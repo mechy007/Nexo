@@ -285,11 +285,11 @@ class NetherNetBedrockTransport : BedrockTransport {
             }
         }
 
-        val data: ByteArray = if (compressed) {
+        val data: ByteArray = (if (compressed) {
             val inflater = Inflater(true) // raw deflate (no zlib header)
             inflater.setInput(payload)
             val decompressed = ByteArray(65536)
-            return try {
+            try {
                 val len = inflater.inflate(decompressed)
                 if (len <= 0) {
                     Log.w("Nexo", "Raw deflate decompression produced no data")
@@ -305,7 +305,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             }
         } else {
             payload
-        } ?: return null
+        }) ?: return null
 
         val packetBuf = Unpooled.wrappedBuffer(data)
         return try {
@@ -633,7 +633,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             reliableChannel.sendMessage(direct)
         }
 
-        private class NetherNetDataChannelUnsafe : AbstractUnsafe() {
+        private inner class NetherNetDataChannelUnsafe : AbstractUnsafe() {
             override fun connect(remoteAddress: SocketAddress, localAddress: SocketAddress, promise: ChannelPromise) {
                 // Connection is established via signaling; mark the promise successful.
                 promise.setSuccess()
