@@ -16,23 +16,23 @@
 
 # --- Cloudburst bedrock-connection -------------------------------------------
 # Netty channel handlers / pipelines are registered via ServiceLoader.
--keep class io.netty.channel.ChannelHandler { *; }
--keepclassmembers io.netty.channel.ChannelHandler { *; }
+-keep interface io.netty.channel.ChannelHandler { *; }
+-keepclassmembers interface io.netty.channel.ChannelHandler { *; }
 -keep class io.netty.handler.codec.** { *; }
--keepclassmembers io.netty.handler.codec.** { *; }
+-keepclassmembers class io.netty.handler.codec.** { *; }
 
 # Cloudburst protocol packets are reflected / instantiated by name.
 -keep class org.cloudburstmc.protocol.** { *; }
--keepclassmembers org.cloudburstmc.protocol.** { *; }
+-keepclassmembers class org.cloudburstmc.protocol.** { *; }
 
 # --- Netty (core + raknet + nethernet) ---------------------------------------
 -keep class io.netty.** { *; }
--keepclassmembers io.netty.** { *; }
+-keepclassmembers class io.netty.** { *; }
 -keepnames class io.netty.util.internal.shaded.** { *; }
 # Netty uses reflection heavily; keep common reflection targets.
 -keepclassmembers class io.netty.** {
-    java.lang.reflect.Method java.lang.reflect.Method getMethod(java.lang.String, java.lang.Class[]);
-    java.lang.reflect.Field java.lang.reflect.Field getField(java.lang.String, java.lang.Class[]);
+    java.lang.reflect.Method getMethod(java.lang.String, java.lang.Class[]);
+    java.lang.reflect.Field getField(java.lang.String, java.lang.Class[]);
 }
 # ServiceLoader registrations for transports.
 -keep class io.netty.channel.ChannelInboundHandlerAdapter { *; }
@@ -40,15 +40,15 @@
 
 # --- libdatachannel-java (WebRTC native bridge) ------------------------------
 -keep class org.webrtc.** { *; }
--keepclassmembers org.webrtc.** { *; }
+-keepclassmembers class org.webrtc.** { *; }
 -keep class tel.schich.** { *; }
--keepclassmembers tel.schich.** { *; }
+-keepclassmembers class tel.schich.** { *; }
 # libdatachannel loads native libs by name — keep the loader class.
 -keep class org.webrtc.NativeLibrary { *; }
 
 # --- MinecraftAuth -----------------------------------------------------------
 -keep class net.raphimc.minecraftauth.** { *; }
--keepclassmembers net.raphimc.minecraftauth.** { *; }
+-keepclassmembers class net.raphimc.minecraftauth.** { *; }
 
 # --- Retain enum values and common annotation types used reflectively --------
 -keep class * extends java.lang.Enum { *; }
@@ -60,7 +60,7 @@
 # --- R8 / Kotlin -------------------------------------------------------------
 # Keep Kotlin metadata & reflection used by kotlinx.serialization.
 -keep class kotlin.** { *; }
--keepclassmembers kotlin.internal.** { *; }
+-keepclassmembers class kotlin.internal.** { *; }
 # Serialization: keep @Serializable classes and their constructors.
 -keep @kotlinx.serialization.Serializable class * { *; }
 -keepclassmembers @kotlinx.serialization.Serializable class * { *; }
@@ -69,6 +69,21 @@
 -keepclasseswithmembers class * {
     native <methods>;
 }
+
+# --- Optional classes that may be missing on Android ---------------------------
+# Netty optional native transport, SSL provider, naming and management classes
+# are only present when the corresponding optional artifacts are bundled.
+-dontwarn io.netty.internal.tcnative.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
+# dev.kastle.webrtc:webrtc-java is excluded from netty-transport-nethernet
+# (app/build.gradle.kts, netty.nethernet exclusion); its classes may be
+# unresolved at link time.
+-dontwarn dev.kastle.webrtc.**
+# SLF4J API used by Netty for logging may not be bundled at runtime on Android.
+-dontwarn org.slf4j.**
 
 # Allow shrinking to remove unused code but keep the above.
 -assumenosideeffects class android.util.Log {
