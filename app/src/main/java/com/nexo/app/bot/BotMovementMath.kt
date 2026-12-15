@@ -15,9 +15,9 @@ object BotMovementMath {
         val dy = to.y - from.y
         val dz = to.z - from.z
         val horiz = kotlin.math.sqrt(dx * dx + dz * dz).toFloat()
-        val yaw = (kotlin.math.atan2(dx.toDouble(), dz.toDouble()).toDegrees().toFloat() - 90f)
+        val yaw = (kotlin.math.toDegrees(kotlin.math.atan2(dx.toDouble(), dz.toDouble())).toFloat() - 90f)
             .coerceIn(-180f, 180f)
-        val pitch = (-kotlin.math.atan2(dy.toDouble(), horiz.toDouble()).toDegrees().toFloat())
+        val pitch = (-kotlin.math.toDegrees(kotlin.math.atan2(dy.toDouble(), horiz.toDouble())).toFloat())
             .coerceIn(-90f, 90f)
         return yaw to pitch
     }

@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
+import okhttp3.toRequestBody
 import okhttp3.Response
 
 /**
@@ -46,7 +46,7 @@ class LlmBrainClient private constructor(
 
     companion object {
         const val TAG = "Nexo.LlmBrain"
-        val JSON = MediaType.get("application/json; charset=utf-8")
+        val JSON = "application/json; charset=utf-8".toMediaType()
 
         /** Create a client wired to [config] with a fresh OkHttpClient. */
         fun create(config: AiBrainConfig): LlmBrainClient =
@@ -128,14 +128,15 @@ class LlmBrainClient private constructor(
         headers: Map<String, String>,
         body: JsonObject,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
-        val requestBuilder = Request.Builder().url(url).post(RequestBody.create(body.toString(), JSON))
+        val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON))
         for ((name, value) in headers) {
-            requestBuilder.addHeader(name, value)
+            request.addHeader(name, value)
         }
-        httpClient.newCall(requestBuilder.build()).use { call ->
-            val response = call.execute()
-            val responseBody = response.body()?.string().orEmpty()
-            response.code() to responseBody
+        val call = httpClient.newCall(request.build())
+        call.use { c ->
+            val response = c.execute()
+            val responseBody = response.body?.string().orEmpty()
+            response.code to responseBody
         }
     }
 
@@ -226,7 +227,7 @@ fun parseLlmAction(json: String): LlmAction {
     val cleaned = extractJson(json)
     return try {
         val obj = JsonParser.parseString(cleaned).asJsonObject
-        val action = obj.getOpt("action")?.asStringOrNull()?.orEmpty().lowercase()
+        val action = obj.getOpt("action")?.asStringOrNull()?.let { it.orEmpty().lowercase() }
         when (action) {
             "say" -> LlmAction.Say(obj.getOpt("text")?.asStringOrNull() ?: "")
             "walk_to" -> LlmAction.WalkTo(

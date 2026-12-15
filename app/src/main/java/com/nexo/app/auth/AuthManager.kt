@@ -162,7 +162,7 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
                 name = server.name ?: "Realm",
                 owner = server.ownerName.orEmpty(),
                 state = server.state,
-                joinEnabled = server.compatible && !server.expired,
+                joinEnabled = server.isCompatible && !server.isExpired,
                 lastModifiedMs = System.currentTimeMillis()
             )
         }

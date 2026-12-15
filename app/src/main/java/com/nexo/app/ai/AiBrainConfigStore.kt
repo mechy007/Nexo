@@ -3,7 +3,7 @@ package com.nexo.app.ai
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.Preferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -92,7 +92,10 @@ class AiBrainConfigStore(
             preferences[booleanPreferencesKey("${key}_auto_reply_chat")] = config.autoReplyChat
             preferences[stringPreferencesKey("${key}_api_key")] = config.apiKey
         }
-        encryptedPrefs?.edit()?.putString("ai_apikey_$botId", config.apiKey)?.apply()
+        encryptedPrefs?.edit()?.apply {
+            putString("ai_apikey_$botId", config.apiKey)
+            apply()
+        }
     }
 
     /** Load config for [botId], falling back to defaults if none stored. */
@@ -127,7 +130,10 @@ class AiBrainConfigStore(
             preferences.remove(booleanPreferencesKey("${key}_auto_reply_chat"))
             preferences.remove(stringPreferencesKey("${key}_api_key"))
         }
-        encryptedPrefs?.edit()?.remove("ai_apikey_$botId")?.apply()
+        encryptedPrefs?.edit()?.apply {
+            remove("ai_apikey_$botId")
+            apply()
+        }
     }
 
     private val configDefaults = AiBrainConfig()

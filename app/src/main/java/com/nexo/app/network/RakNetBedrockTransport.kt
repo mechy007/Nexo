@@ -80,6 +80,8 @@ class RakNetBedrockTransport : BedrockTransport {
         try {
             group = NioEventLoopGroup(1)
 
+            var sessionRef: BedrockClientSession? = null
+
             val client = Bootstrap()
                 .group(group)
                 .channelFactory(RakChannelFactory.client(NioDatagramChannel::class.java))
@@ -88,6 +90,7 @@ class RakNetBedrockTransport : BedrockTransport {
                 .option(RakChannelOption.RAK_GUID, ThreadLocalRandom.current().nextLong())
                 .handler(object : BedrockClientInitializer() {
                     override fun initSession(session: BedrockClientSession) {
+                        sessionRef = session
                         session.codec = codec
                         session.packetHandler = object : BedrockPacketHandler {
                             override fun handlePacket(packet: BedrockPacket): PacketSignal {
@@ -113,14 +116,14 @@ class RakNetBedrockTransport : BedrockTransport {
 
             val connectFuture = client.connect(InetSocketAddress(connectInfo.host, connectInfo.port))
             connectFuture.syncUninterruptibly()
-            channel = connectFuture.channel
-            session = channel?.pipeline?.get(BedrockClientSession::class.java)
+            channel = connectFuture.channel()
+            session = sessionRef
 
             // Complete the Bedrock handshake over the session.
             performBedrockHandshake(connectInfo)
 
             Log.i("Nexo", "RakNet connected to ${connectInfo.host}:${connectInfo.port}")
-            BotConnectionResult.Connected(sessionId = channel!!.id.asLongText())
+            BotConnectionResult.Connected(sessionId = channel!!.id().asLongText())
         } catch (e: Exception) {
             closeInternals()
             BotConnectionResult.Failed(e, retryable = true)

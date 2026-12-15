@@ -10,8 +10,6 @@ import io.netty.channel.ChannelMetadata
 import io.netty.channel.ChannelOutboundBuffer
 import io.netty.channel.ChannelPromise
 import io.netty.handler.codec.ByteToMessageDecoder
-import io.netty.handler.codec.compression.ZlibCodecFactory
-import io.netty.handler.codec.compression.ZlibWrapper
 import io.netty.util.concurrent.ImmediateEventExecutor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,8 +21,8 @@ import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
 import org.cloudburstmc.protocol.bedrock.data.auth.AuthType
 import org.cloudburstmc.protocol.bedrock.data.auth.CertificateChainPayload
 import org.cloudburstmc.protocol.bedrock.data.auth.TokenPayload
+import org.cloudburstmc.protocol.bedrock.netty.BedrockPacketCodec_v3
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
-import org.cloudburstmc.protocol.bedrock.packet.BedrockPacketCodec_v3
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacketHandler
 import org.cloudburstmc.protocol.bedrock.packet.ClientToServerHandshakePacket
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket
@@ -34,6 +32,7 @@ import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils
 import org.cloudburstmc.protocol.common.PacketSignal
+import dev.kastle.netty.channel.nethernet.NetherNetClientSignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetDiscoverySignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetXboxRpcSignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetXboxSignaling
@@ -100,10 +99,12 @@ class NetherNetBedrockTransport : BedrockTransport {
             val connectionId = System.currentTimeMillis()
 
             // Get ICE servers from signaling, using the target network ID.
-            val iceServers = signaling.connect(connectInfo.toSocketAddress(networkId)).get()
+            val iceFut = signaling.connect(connectInfo.toSocketAddress(networkId))
+            val iceServers = iceFut.get()
+            val iceUris = iceServers.flatMap { it.uris }
 
             val pc = PeerConnection.createPeer(
-                PeerConnectionConfiguration.DEFAULT.withIceServers(iceServers),
+                PeerConnectionConfiguration.DEFAULT.withIceServers(iceUris),
                 ImmediateEventExecutor.INSTANCE
             )
 
@@ -113,18 +114,18 @@ class NetherNetBedrockTransport : BedrockTransport {
             }
 
             // Register local description callback -> send SDP offer via signaling to the target peer.
-            pc.onLocalDescription.register { sdp, type ->
+            pc.onLocalDescription.register { _, sdp, type ->
                 Log.d("Nexo", "Local description: $type")
                 signaling.sendSignal(networkId, "CONNECTREQUEST $connectionId $sdp")
             }
 
             // Register local candidate callback -> send ICE candidate via signaling to the target peer.
-            pc.onLocalCandidate.register { candidate ->
+            pc.onLocalCandidate.register { _, candidate, _ ->
                 Log.d("Nexo", "Local candidate: $candidate")
                 signaling.sendSignal(networkId, "CANDIDATEADD $connectionId $candidate")
             }
 
-            pc.onStateChange.register { state ->
+            pc.onStateChange.register { _, state ->
                 Log.d("Nexo", "PeerConnection state: $state")
             }
 
@@ -153,7 +154,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             performBedrockHandshake(connectInfo)
 
             Log.i("Nexo", "NetherNet connected to $networkId")
-            BotConnectionResult.Connected(dataChannel.id.toString())
+            BotConnectionResult.Connected(dataChannel.id().toString())
         } catch (e: Exception) {
             closeInternals()
             BotConnectionResult.Failed(e, retryable = true)
@@ -198,14 +199,11 @@ class NetherNetBedrockTransport : BedrockTransport {
     }
 
     private fun setupDataChannel(dc: DataChannel) {
-        dc.onMessage.register { _, buffer ->
+        dc.onMessage.register { _, buffer: java.nio.ByteBuffer ->
             val bytes = bufferToByteArray(buffer)
             onDataChannelMessage(bytes)
         }
         dc.onBufferedAmountLow.register { }
-        dc.onStateChange.register { state ->
-            Log.d("Nexo", "DataChannel state: $state")
-        }
     }
 
     private fun onDataChannelMessage(bytes: ByteArray) {
@@ -258,7 +256,6 @@ class NetherNetBedrockTransport : BedrockTransport {
         // logical pipeline. Inbound frames pass through VarInt length framing, zlib raw
         // decompression, and Bedrock packet decoding before reaching the packet handler.
         channel.addPipelineHandler("varint-frame", varIntFrameDecoder)
-        channel.addPipelineHandler("zlib", ZlibCodecFactory.newZlibDecoder(ZlibWrapper.RAW))
         channel.addPipelineHandler("bedrock-codec", BedrockPacketCodec_v3())
         channel.addPipelineHandler("bedrock-handler", object : BedrockPacketHandler {
             override fun handle(packet: BedrockPacket): PacketSignal {
@@ -315,8 +312,6 @@ class NetherNetBedrockTransport : BedrockTransport {
         val helper = codec.createHelper()
         val buf: ByteBuf = Unpooled.buffer()
         return try {
-            val id = codec.getPacketDefinition(packet.javaClass as Class<*>)?.id ?: 0
-            org.cloudburstmc.protocol.common.util.VarInts.writeUnsignedInt(buf, id.toLong())
             codec.tryEncode(helper, buf, packet)
             val bytes = ByteArray(buf.readableBytes())
             buf.readBytes(bytes)

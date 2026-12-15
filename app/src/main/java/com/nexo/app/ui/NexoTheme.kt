@@ -4,14 +4,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.isSystemInDarkTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextStyle
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LocalContext
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import android.content.res.Configuration
 
 private val DarkColorScheme = darkColorScheme(
     primary = Color(0xFFBB86FC),
@@ -29,8 +30,13 @@ private val LightColorScheme = lightColorScheme(
 )
 
 @Composable
-fun NexoTheme(darkTheme: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+fun NexoTheme(darkTheme: Boolean = false, content: @Composable () -> Unit) {
+    val resolvedDarkTheme = if (!darkTheme) {
+        LocalContext.current.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    } else {
+        darkTheme
+    }
+    val colorScheme = if (resolvedDarkTheme) DarkColorScheme else LightColorScheme
     MaterialTheme(colorScheme = colorScheme, content = content)
 }
 

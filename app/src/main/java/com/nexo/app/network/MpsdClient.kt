@@ -143,11 +143,12 @@ class OkHttpNetherNetSignaling(
 
     override fun connect(accessToken: String, listener: SignalingListener) {
         val url = "${config.nethernetSignalingUrl}?access_token=$accessToken"
+        val signaling = this
         webSocket = client.newWebSocket(
             Request.Builder().url(url).build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    OkHttpNetherNetSignaling.this.webSocket = webSocket
+                    signaling.webSocket = webSocket
                     listener.onConnected()
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {

@@ -1,21 +1,25 @@
 package com.nexo.app.bot
 
 import android.util.Log
+import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.util.concurrent.FastThreadLocal
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.EmptyCoroutineContext
-import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
 import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
 import org.cloudburstmc.protocol.bedrock.data.GameType
+import org.cloudburstmc.protocol.bedrock.data.Vector3f
 import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket
+import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
 import org.cloudburstmc.protocol.bedrock.packet.MovePlayerPacket
 import org.cloudburstmc.protocol.bedrock.packet.RemoveEntityPacket
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket
 import org.cloudburstmc.protocol.common.util.VarInts
 import com.nexo.app.network.BedrockBotClient
+
+private fun Vector3f.toVec3(): Vec3 = Vec3(x, y, z)
 
 /**
  * Decodes inbound Bedrock packets for a session and folds them into the
@@ -42,8 +46,8 @@ class BotPacketListener private constructor(
     private val codec = Bedrock_v975.CODEC
 
     // Reusable decode buffer to avoid allocations on the hot packet path.
-    private val bufThreadLocal = FastThreadLocal<io.netty.buffer.ByteBuf> {
-        Unpooled.buffer(1024)
+    private val bufThreadLocal: FastThreadLocal<ByteBuf> = object : FastThreadLocal<ByteBuf>() {
+        override fun initialValue(): ByteBuf = Unpooled.buffer(1024)
     }
 
     private var isAttached = false
@@ -91,7 +95,7 @@ class BotPacketListener private constructor(
     }
 
     private fun onStartGame(packet: StartGamePacket) {
-        val pos = toVec3(packet.playerPosition)
+        val pos = packet.playerPosition.toVec3()
         val rotation = packet.rotation
         store.update(botId) { state ->
             state.copy(
@@ -114,9 +118,10 @@ class BotPacketListener private constructor(
     }
 
     private fun onMovePlayer(packet: MovePlayerPacket) {
-        val pos = toVec3(packet.position)
+        val pos = packet.position.toVec3()
         val rotation = packet.rotation
-        if (packet.runtimeEntityId == stateFor().runtimeEntityId) {
+        val current = store.stateFor(botId)
+        if (packet.runtimeEntityId == current.runtimeEntityId) {
             store.update(botId) { state ->
                 state.copy(
                     position = pos,
@@ -162,7 +167,7 @@ class BotPacketListener private constructor(
     private fun onAddPlayer(packet: AddPlayerPacket) {
         val runtimeId = packet.runtimeEntityId
         if (runtimeId == 0L) return
-        val pos = packet.position
+        val pos = packet.position.toVec3()
         val rotation = packet.rotation
         store.update(botId) { state ->
             val entities = state.nearbyEntities.toMutableMap()
@@ -170,7 +175,7 @@ class BotPacketListener private constructor(
                 entityId = packet.uniqueEntityId,
                 runtimeEntityId = runtimeId,
                 type = "player",
-                position = toVec3(pos),
+                position = pos,
                 yaw = if (rotation != null) rotation.x else 0f,
                 pitch = if (rotation != null) rotation.y else 0f,
                 lastSeenMs = System.currentTimeMillis(),
@@ -181,7 +186,7 @@ class BotPacketListener private constructor(
     }
 
     private fun onRemoveEntity(packet: RemoveEntityPacket) {
-        val runtimeId = packet.runtimeEntityId
+        val runtimeId = packet.uniqueEntityId
         if (runtimeId == 0L) return
         store.update(botId) { state ->
             val entities = state.nearbyEntities.toMutableMap()

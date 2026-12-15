@@ -9,6 +9,7 @@ import com.nexo.app.ai.AiBrainConfigStore
 import com.nexo.app.ai.BotBrainRunner
 import com.nexo.app.ai.LocalWebSocketBridge
 import com.nexo.app.auth.AuthManager
+import com.nexo.app.auth.AuthResult
 import com.nexo.app.auth.TokenStorage
 import com.nexo.app.bot.BotWorldStateStore
 import com.nexo.app.model.AppConfig
@@ -125,9 +126,9 @@ class NexoController(private val context: Context) : CoroutineScope {
     fun beginLogin() = launch {
         try {
             val result = authManager.beginLogin()
-            if (result is AuthManager.AuthResult.InProgress) {
+            if (result is AuthResult.InProgress) {
                 loginInfoState.value = result.loginInfo
-            } else if (result is AuthManager.AuthResult.Failure) {
+            } else if (result is AuthResult.Failure) {
                 Log.e(TAG, "Login failed", result.exception)
             }
         } catch (e: Exception) {
@@ -138,10 +139,10 @@ class NexoController(private val context: Context) : CoroutineScope {
     /** Complete device-code login with the user code. */
     fun completeLogin(deviceCode: String) = launch {
         val result = authManager.completeLogin(deviceCode)
-        if (result is AuthManager.AuthResult.Success) {
+        if (result is AuthResult.Success) {
             tokensState.value = result.tokens
             loginInfoState.value = null
-        } else if (result is AuthManager.AuthResult.Failure) {
+        } else if (result is AuthResult.Failure) {
             Log.e(TAG, "completeLogin failed", result.exception)
         }
     }
@@ -179,7 +180,7 @@ class NexoController(private val context: Context) : CoroutineScope {
     /** Load Realms worlds. */
     fun loadRealms() = launch {
         val result = authManager.listRealms()
-        if (result is AuthManager.AuthResult.RealmsList) {
+        if (result is AuthResult.RealmsList) {
             realmsWorldsState.value = result.worlds
         }
     }

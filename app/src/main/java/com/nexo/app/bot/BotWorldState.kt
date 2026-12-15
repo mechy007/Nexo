@@ -2,6 +2,8 @@ package com.nexo.app.bot
 
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * A 3D position in the Bedrock world, independent of the bedrock-codec
@@ -104,7 +106,7 @@ object BotWorldStateLimits {
 class BotWorldStateStore {
 
     private val states = mutableMapOf<String, BotWorldState>()
-    private val flows = mutableMapOf<String, androidx.coroutines.flow.StateFlow<BotWorldState>>()
+    private val flows = mutableMapOf<String, StateFlow<BotWorldState>>()
     private val lock = ReentrantLock()
 
     /** Runs [block] while holding the store lock. Reentrant (safe for nested calls). */
@@ -126,14 +128,12 @@ class BotWorldStateStore {
     fun stateFor(botId: String): BotWorldState = withLock { stateForUnlocked(botId) }
 
     /** Returns a hot [StateFlow] emitting the current and future snapshots for a bot. */
-    fun flowFor(botId: String): androidx.coroutines.flow.StateFlow<BotWorldState> = withLock {
+    fun flowFor(botId: String): StateFlow<BotWorldState> = withLock {
         flows.getOrPut(botId) {
-            androidx.coroutines.flow.MutableStateFlow(stateForUnlocked(botId))
-                .let { flow ->
-                    // Re-emit whenever the underlying snapshot is replaced.
-                    flow.value = stateForUnlocked(botId)
-                    flow
-                }
+            MutableStateFlow(stateForUnlocked(botId)).also { flow ->
+                // Re-emit whenever the underlying snapshot is replaced.
+                flow.value = stateForUnlocked(botId)
+            }
         }
     }
 
@@ -143,7 +143,7 @@ class BotWorldStateStore {
         val next = builder(previous)
         states[botId] = next
         flows.getOrPut(botId) {
-            androidx.coroutines.flow.MutableStateFlow(next)
+            MutableStateFlow(next)
         }.value = next
     }
 
@@ -166,7 +166,7 @@ class BotWorldStateStore {
     /** Replaces the nearby-entities map (called by the packet listener on entity updates). */
     fun setNearbyEntities(botId: String, entities: Map<Long, EntityInfo>) = withLock {
         update(botId) { state ->
-            state.copy(nearbyEntities = entities.take(BotWorldStateLimits.MAX_NEARBY_ENTITIES),
+            state.copy(nearbyEntities = entities.entries.take(BotWorldStateLimits.MAX_NEARBY_ENTITIES).toMap(),
                 updatedAtMs = System.currentTimeMillis())
         }
     }

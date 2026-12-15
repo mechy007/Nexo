@@ -63,7 +63,7 @@ class LocalWebSocketBridge private constructor(
                         p.addLast(WebSocketFrameHandler())
                     }
                 })
-            channel = bootstrap.bind(InetSocketAddress("127.0.0.1", port)).sync().channel
+            channel = bootstrap.bind(InetSocketAddress("127.0.0.1", port)).sync().channel()
             Log.i(TAG, "Local WebSocket bridge listening on ws://127.0.0.1:$port/ws")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start WebSocket bridge on port $port", e)
@@ -79,7 +79,7 @@ class LocalWebSocketBridge private constructor(
             try { ctx.close() } catch (_: Exception) {}
         }
         sessions.clear()
-        channel?.close().syncUninterruptibly()
+        channel?.close()?.syncUninterruptibly()
         channel = null
         group?.shutdownGracefully()
         group = null

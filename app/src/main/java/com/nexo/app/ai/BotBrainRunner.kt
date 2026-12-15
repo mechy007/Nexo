@@ -6,6 +6,7 @@ import com.nexo.app.bot.BotActionExecutor
 import com.nexo.app.bot.BotPacketListener
 import com.nexo.app.bot.BotWorldState
 import com.nexo.app.bot.BotWorldStateStore
+import com.nexo.app.bot.DecisionEntry
 import com.nexo.app.network.BedrockBotClient
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineScope

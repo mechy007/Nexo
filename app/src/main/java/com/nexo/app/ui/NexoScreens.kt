@@ -42,6 +42,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -59,6 +61,7 @@ import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
+import com.nexo.app.ai.AiBrainConfig
 import com.nexo.app.ai.AiBrainProvider
 import com.nexo.app.model.FriendSession
 import com.nexo.app.model.RealmsWorld
@@ -205,8 +208,8 @@ fun DeployScreen(
                         items(lanServers, key = { it.address }) { server ->
                             ListItem(
                                 modifier = Modifier.clickable { controller.startRakNetBot(botName, server.address, server.port) },
-                                headlineText = { Text("${server.address}:${server.port}") },
-                                supportingText = { Text("${server.motd} · ${server.playerCount}/${server.maxPlayers} · v${server.version}") },
+                                headlineContent = { Text("${server.address}:${server.port}") },
+                                supportingContent = { Text("${server.motd} · ${server.playerCount}/${server.maxPlayers} · v${server.version}") },
                             )
                         }
                     }
@@ -229,8 +232,8 @@ fun DeployScreen(
                             items(friends, key = { it.xuid }) { friend ->
                                 ListItem(
                                     modifier = Modifier.clickable { controller.startNetherNetBot(botName, friend) },
-                                    headlineText = { Text(friend.gamertag) },
-                                    supportingText = { Text("${friend.deviceType} · ${friend.titleId}") },
+                                    headlineContent = { Text(friend.gamertag) },
+                                    supportingContent = { Text("${friend.deviceType} · ${friend.titleId}") },
                                 )
                             }
                         }
@@ -254,8 +257,8 @@ fun DeployScreen(
                             items(realms, key = { it.worldId.toString() }) { world ->
                                 ListItem(
                                     modifier = Modifier.clickable { if (world.joinEnabled) controller.startRealmsBot(botName, world) },
-                                    headlineText = { Text(world.name) },
-                                    supportingText = { Text("Owner: ${world.owner} · ${world.state}") },
+                                    headlineContent = { Text(world.name) },
+                                    supportingContent = { Text("Owner: ${world.owner} · ${world.state}") },
                                     enabled = world.joinEnabled,
                                 )
                             }
@@ -273,7 +276,7 @@ fun DeployScreen(
                     label = { Text("Bot name") },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Text("Auth: ${if (tokens != null) "Xbox Live (${tokens.gamertag ?: "?"})" else "Offline account"}",
+                Text("Auth: ${if (tokens != null) "Xbox Live (${tokens?.gamertag ?: "?"})" else "Offline account"}",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -344,14 +347,14 @@ fun ConsoleScreen(controller: NexoController) {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(state.chatLog, key = { it.timestampMs }) { entry ->
                         ListItem(
-                            headlineText = { Text(entry.source) },
-                            supportingText = { Text(entry.message, maxLines = 2) },
+                            headlineContent = { Text(entry.source) },
+                            supportingContent = { Text(entry.message, maxLines = 2) },
                         )
                     }
                     items(state.decisionLog, key = { it.timestampMs }) { entry ->
                         ListItem(
-                            headlineText = { Text("AI: ${entry.action}") },
-                            supportingText = { Text(entry.observation, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) },
+                            headlineContent = { Text("AI: ${entry.action}") },
+                            supportingContent = { Text(entry.observation, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) },
                         )
                     }
                 }
