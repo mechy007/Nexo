@@ -64,6 +64,8 @@ class TokenStorage(
     private val KEY_USER_HASH = stringPreferencesKey("user_hash")
     private val KEY_GAMERTAG = stringPreferencesKey("gamertag")
     private val KEY_XUID = stringPreferencesKey("xuid")
+    private val KEY_MCTOKEN = stringPreferencesKey("mctoken")
+    private val KEY_MULTIPLAYER_TOKEN = stringPreferencesKey("multiplayer_token")
 
     /** Persist the full [BedrockAuthManager] JSON (for certChain / multiplayerToken / XSTS restoration). */
     suspend fun saveAuthJson(json: String) = withContext(dispatcher) {
@@ -97,6 +99,8 @@ class TokenStorage(
             preferences[KEY_USER_HASH] = tokens.userHash ?: ""
             preferences[KEY_GAMERTAG] = tokens.gamertag ?: ""
             preferences[KEY_XUID] = tokens.xuid ?: ""
+            preferences[KEY_MCTOKEN] = tokens.mctoken ?: ""
+            preferences[KEY_MULTIPLAYER_TOKEN] = tokens.multiplayerToken ?: ""
         }
         encryptedPrefs?.edit()?.apply {
             putString("access_token", tokens.accessToken)
@@ -107,6 +111,8 @@ class TokenStorage(
             tokens.userHash?.let { putString("user_hash", it) }
             tokens.gamertag?.let { putString("gamertag", it) }
             tokens.xuid?.let { putString("xuid", it) }
+            tokens.mctoken?.let { putString("mctoken", it) }
+            tokens.multiplayerToken?.let { putString("multiplayer_token", it) }
             apply()
         }
     }
@@ -125,6 +131,8 @@ class TokenStorage(
                 userHash = prefs[KEY_USER_HASH].takeIf { it?.isNotEmpty() == true },
                 gamertag = prefs[KEY_GAMERTAG].takeIf { it?.isNotEmpty() == true },
                 xuid = prefs[KEY_XUID].takeIf { it?.isNotEmpty() == true },
+                mctoken = prefs[KEY_MCTOKEN].takeIf { it?.isNotEmpty() == true },
+                multiplayerToken = prefs[KEY_MULTIPLAYER_TOKEN].takeIf { it?.isNotEmpty() == true },
             )
         }
     }
@@ -140,6 +148,8 @@ class TokenStorage(
             preferences.remove(KEY_USER_HASH)
             preferences.remove(KEY_GAMERTAG)
             preferences.remove(KEY_XUID)
+        preferences.remove(KEY_MCTOKEN)
+        preferences.remove(KEY_MULTIPLAYER_TOKEN)
         }
         encryptedPrefs?.edit()?.clear()?.apply()
     }

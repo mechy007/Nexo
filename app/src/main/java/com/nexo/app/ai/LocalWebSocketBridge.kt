@@ -39,6 +39,7 @@ class LocalWebSocketBridge private constructor(
     private val TAG = "Nexo.WsBridge"
 
     private var group: NioEventLoopGroup? = null
+    private var workerGroup: NioEventLoopGroup? = null
     private var channel: io.netty.channel.Channel? = null
 
     /** Connected client handler contexts (broadcast targets). */
@@ -48,10 +49,11 @@ class LocalWebSocketBridge private constructor(
     suspend fun start() = withContext(Dispatchers.IO) {
         stop() // ensure no leftover
         group = NioEventLoopGroup(1, DefaultThreadFactory("nexo-ws-boss", true))
-        val workerGroup = NioEventLoopGroup(0, DefaultThreadFactory("nexo-ws-worker", true))
+        val localWorkerGroup = NioEventLoopGroup(0, DefaultThreadFactory("nexo-ws-worker", true))
+        workerGroup = localWorkerGroup
         try {
             val bootstrap = ServerBootstrap()
-                .group(group, workerGroup)
+                .group(group, localWorkerGroup)
                 .channel(NioServerSocketChannel::class.java)
                 .childHandler(object : ChannelInitializer<SocketChannel>() {
                     override fun initChannel(ch: SocketChannel) {
@@ -67,8 +69,9 @@ class LocalWebSocketBridge private constructor(
             Log.i(TAG, "Local WebSocket bridge listening on ws://127.0.0.1:$port/ws")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start WebSocket bridge on port $port", e)
-            try { workerGroup.shutdownGracefully() } catch (_: Exception) {}
+            try { localWorkerGroup.shutdownGracefully() } catch (_: Exception) {}
             group = null
+            workerGroup = null
             throw e
         }
     }
@@ -83,6 +86,8 @@ class LocalWebSocketBridge private constructor(
         channel = null
         group?.shutdownGracefully()
         group = null
+        workerGroup?.shutdownGracefully()
+        workerGroup = null
         Log.i(TAG, "Local WebSocket bridge stopped")
     }
 

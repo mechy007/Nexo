@@ -68,6 +68,12 @@ data class ConnectInfo(
     val mctoken: String? = null,        // Minecraft session "MCToken ..." (NetherNet signaling auth)
     val certificateChain: String? = null, // Mojang JWT + identity JWT (RakNet LoginPacket auth payload)
     val multiplayerToken: String? = null, // Modern TokenPayload JWT (RakNet LoginPacket auth payload)
+    // ---- Friend-world join parameters (MPSD + XUID selection + nonce) ----
+    val networkId: String? = null,          // NetherNet ID (uint64 as string) from SupportedConnections
+    val peerId: String? = null,             // PmsgId (UUID) for JSON-RPC, or NetherNet ID for legacy
+    val signallingProtocol: String? = null, // "jsonrpc" | "legacy"
+    val connectionType: Int? = null,        // 7 = JSON-RPC, 3 = legacy
+    val worldNonce: String? = null,         // World join nonce from properties.custom.nonces[xuid]
 )
 
 /**
@@ -149,17 +155,28 @@ class BedrockBotClient(
 
     /**
      * Connect to an Xbox Live friend world via NetherNet WebRTC signaling.
+     *
+     * Reads the resolved connection route (networkId, peerId, signallingProtocol,
+     * connectionType) and world nonce from [friend.route] when available, falling
+     * back to the friend's own fields.
      */
     fun connectNetherNet(sessionId: String, friend: FriendSession, tokens: XboxTokens) {
         scope.launch {
             withContext(Dispatchers.IO) {
+                val route = friend.route
                 startSession(sessionId, BotType.NetherNet, friend.xuid ?: friend.gamertag ?: friend.joinInfo) {
                     connect(ConnectInfo(
                         type = BotType.NetherNet,
                         host = "", port = 0,
-                        accessToken = tokens.accessToken,
+                        accessToken = tokens.xboxLiveToken ?: tokens.accessToken,
                         friendXuid = friend.xuid,
                         mctoken = tokens.mctoken,
+                        multiplayerToken = tokens.multiplayerToken,
+                        networkId = route?.networkId ?: friend.joinInfo.takeIf { it.isNotBlank() },
+                        peerId = route?.peerId,
+                        signallingProtocol = route?.signallingProtocol,
+                        connectionType = route?.connectionType,
+                        worldNonce = friend.worldNonce,
                     ))
                 }
             }
@@ -176,9 +193,10 @@ class BedrockBotClient(
                     connect(ConnectInfo(
                         type = BotType.Realms,
                         host = "", port = 0,
-                        accessToken = tokens.accessToken,
+                        accessToken = tokens.xboxLiveToken ?: tokens.accessToken,
                         realmsWorldId = world.worldId,
                         mctoken = tokens.mctoken,
+                        multiplayerToken = tokens.multiplayerToken,
                     ))
                 }
             }

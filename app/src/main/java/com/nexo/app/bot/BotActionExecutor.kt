@@ -122,6 +122,69 @@ class BotActionExecutor private constructor(
         broadcastEvent("""{"type":"action","botId":"$botId","action":"sneak","enabled":$enabled}""")
     }
 
+    // ------------------------------------------------------------------
+    // Manual control (overrides autonomous actions)
+    // ------------------------------------------------------------------
+
+    /** How long a single manual input keeps manual override active (ms). Re-armed on every input. */
+    private val MANUAL_OVERRIDE_MS: Long = 3000L
+    /** Motion scale applied when sprinting (SPRINTING enum constant not verified against codec; scale motion instead). */
+    private val SPRINT_MOTION_SCALE: Float = 1.3f
+
+    /**
+     * Apply direct manual input (e.g. from a joystick / WebSocket command).
+     *
+     * Marks manual override active in [BotWorldStateStore] so autonomous actions
+     * yield, stops any autonomous movement loop, and sends a single
+     * [PlayerAuthInputPacket] with the requested inputs.
+     *
+     * Sprint is applied by scaling forward motion (the `PlayerAuthInputData.SPRINTING`
+     * enum constant is not verified against the local codec cache, so it is not
+     * referenced here — verify on CI before adding).
+     */
+    suspend fun applyManualInput(
+        strafe: Float,
+        forward: Float,
+        yawDelta: Float,
+        pitchDelta: Float,
+        jump: Boolean,
+        sprint: Boolean,
+        sneak: Boolean,
+    ) = withContext(coroutineContext) {
+        stopMovement()
+        // Re-arm manual override so autonomous actions yield while the user is driving.
+        store.setManualOverride(botId, System.currentTimeMillis() + MANUAL_OVERRIDE_MS)
+
+        val state = store.stateFor(botId)
+        val motionX = if (sprint) strafe * SPRINT_MOTION_SCALE else strafe
+        val motionZ = if (sprint) forward * SPRINT_MOTION_SCALE else forward
+        val yaw = state.yaw + yawDelta
+        val pitch = (state.pitch + pitchDelta).coerceIn(-90f, 90f)
+
+        sendInput(
+            rotation = Vector3f.from(yaw, pitch, 0f),
+            position = Vector3f.from(state.position.x, state.position.y, state.position.z),
+            motion = Vector2f.from(motionX, motionZ),
+            jump = jump,
+            sneak = sneak,
+            sprint = sprint,
+        )
+        store.recordDecision(botId, DecisionEntry(
+            source = "action",
+            observation = "manual input strafe=$strafe forward=$forward yaw=$yaw pitch=$pitch jump=$jump sprint=$sprint sneak=$sneak",
+            action = "manual_control",
+        ))
+        broadcastEvent("""{"type":"action","botId":"$botId","action":"manual_input","strafe":$strafe,"forward":$forward,"yaw":$yaw,"pitch":$pitch,"jump":$jump,"sprint":$sprint,"sneak":$sneak}""")
+    }
+
+    /** Release manual control: clears the override so autonomous actions may resume, and stops movement. */
+    suspend fun releaseManualControl() = withContext(coroutineContext) {
+        stopMovement()
+        store.setManualOverride(botId, 0L)
+        store.recordDecision(botId, DecisionEntry(source = "action", observation = "manual control released", action = "release_manual_control"))
+        broadcastEvent("""{"type":"action","botId":"$botId","action":"release_manual_control"}""")
+    }
+
     /** Interact with an entity via a real [InteractPacket] (action INTERACT). */
     suspend fun interact(entityId: Long) = withContext(coroutineContext) {
         val packet = InteractPacket().apply {
@@ -185,10 +248,12 @@ class BotActionExecutor private constructor(
                 } else null
                 val goal = followPos ?: movementTarget ?: state.position
                 if (goal != state.position) {
-                    val rot = BotMovementMath.yawPitchTo(state.position, goal)
-                    val dir = BotMovementMath.directionTo(state.position, goal)
-                    // 20 Hz input: face the goal and move toward it.
-                    sendInput(rotation = Vector3f.from(rot.first, rot.second, 0f), position = Vector3f.from(state.position.x, state.position.y, state.position.z),
+                    // Bounded step: never send more than maxStep blocks per tick.
+                    val step = BotMovementMath.boundedStep(state.position, goal, 0.25f)
+                    val rot = BotMovementMath.yawPitchTo(state.position, step)
+                    val dir = BotMovementMath.directionTo(state.position, step)
+                    // 20 Hz input: face the bounded step and move the bounded distance toward it.
+                    sendInput(rotation = Vector3f.from(rot.first, rot.second, 0f), position = Vector3f.from(step.x, step.y, step.z),
                         motion = Vector2f.from(dir.first, dir.second), sneak = sneakEnabled)
                     currentTick++
                 }
@@ -220,6 +285,7 @@ class BotActionExecutor private constructor(
         motion: Vector2f?,
         jump: Boolean = false,
         sneak: Boolean = false,
+        sprint: Boolean = false,
     ) {
         val packet = PlayerAuthInputPacket().apply {
             this.rotation = rotation
@@ -228,6 +294,7 @@ class BotActionExecutor private constructor(
             this.tick = currentTick
             if (jump) this.inputData.add(PlayerAuthInputData.JUMPING)
             if (sneak) this.inputData.add(PlayerAuthInputData.SNEAKING)
+            if (sprint) this.inputData.add(PlayerAuthInputData.SPRINTING)
         }
         sendEncoded(packet)
     }

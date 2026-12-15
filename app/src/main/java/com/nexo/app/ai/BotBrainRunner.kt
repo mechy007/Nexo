@@ -2,9 +2,9 @@ package com.nexo.app.ai
 
 import android.content.Context
 import android.util.Log
+import com.nexo.app.auth.AuthManager
 import com.nexo.app.bot.BotActionExecutor
 import com.nexo.app.bot.BotPacketListener
-import com.nexo.app.bot.BotWorldState
 import com.nexo.app.bot.BotWorldStateStore
 import com.nexo.app.bot.DecisionEntry
 import com.nexo.app.network.BedrockBotClient
@@ -24,8 +24,12 @@ import kotlinx.coroutines.withContext
  *
  * Each loop: load [AiBrainConfig], build a compact observation from
  * [BotWorldStateStore], ask [LlmBrainClient] (or the rule-based fallback) for an
- * [LlmAction], and dispatch it to [BotActionExecutor]. The loop runs at
- * [AiBrainConfig.decisionIntervalMs] on [Dispatchers.IO] — never the main thread.
+ * [LlmAction], run it through [GameplayPlanner] + [GameplayActionGate] +
+ * [SafetyMonitor] (fail-closed), and only then dispatch to [BotActionExecutor].
+ *
+ * Autonomous actions are skipped/yielded during manual override. Consequential
+ * actions are held in [BotWorldStateStore.pendingConfirmationAction] until
+ * confirmed via [confirmPendingAction] / [rejectPendingAction].
  *
  * Start/stop is keyed by botId; a [sessionId] wires the packet listener and
  * action executor to the matching BedrockBotClient session.
@@ -35,10 +39,21 @@ class BotBrainRunner private constructor(
     private val store: BotWorldStateStore,
     private val context: Context,
     private val configStore: AiBrainConfigStore,
+    /** Current auth manager; nullable until set by the runtime. Null => not authenticated (fail-closed). */
+    var authManager: AuthManager? = null,
     private val broadcast: ((String) -> Unit)? = null,
 ) : CoroutineScope {
 
     override val coroutineContext: CoroutineContext = SupervisorJob() + Dispatchers.IO
+
+    /** Safety monitor for autonomous execution (fail-closed). */
+    private val safetyMonitor = SafetyMonitor()
+
+    /** Bots that have been user-confirmed for one pending consequential action. */
+    private val userConfirmedFlags = mutableMapOf<String, Boolean>()
+
+    /** Consequential actions awaiting user confirmation, keyed by botId. */
+    private val pendingActions = mutableMapOf<String, LlmAction>()
 
     /** One entry per running brain: job + attached listener + executor. */
     private data class BotBrain(
@@ -87,28 +102,194 @@ class BotBrainRunner private constructor(
 
     /** Dispatch a parsed [LlmAction] to the running bot's executor (main-safe to call). */
     suspend fun executeAction(botId: String, action: LlmAction) = withContext(coroutineContext) {
-        val brain = brains[botId] ?: return@withContext
-        when (action) {
-            is LlmAction.Say -> launch { brain.executor.say(action.text) }
-            is LlmAction.WalkTo -> launch { brain.executor.walkToward(action.x, action.y, action.z) }
-            is LlmAction.Follow -> launch { brain.executor.followPlayer(action.name) }
-            is LlmAction.LookAt -> launch { brain.executor.lookAt(action.x, action.y, action.z) }
-            LlmAction.Jump -> launch { brain.executor.jump() }
-            is LlmAction.Interact -> launch { brain.executor.interact(action.entityId) }
-            is LlmAction.Attack -> launch { brain.executor.attack(action.entityId) }
-            LlmAction.Idle -> { /* do nothing */ }
-        }
-        store.recordDecision(botId, DecisionEntry(
-            source = "external",
-            observation = "external command",
-            action = actionToString(action),
-        ))
+        gatedExecute(botId, action)
     }
 
     /** Parse a raw JSON action command and dispatch it to the running bot's executor. */
     suspend fun executeExternal(botId: String, commandJson: String) = withContext(coroutineContext) {
         val action = parseLlmAction(commandJson)
-        executeAction(botId, action)
+        gatedExecute(botId, action)
+    }
+
+    /**
+     * Confirm a pending consequential action for [botId]. Executes the held action
+     * after confirmation.
+     */
+    fun confirmPendingAction(botId: String) {
+        val action = pendingActions.remove(botId)
+        store.setPendingConfirmation(botId, null)
+        userConfirmedFlags[botId] = true
+        if (action != null) {
+            // Re-dispatch the held action now that the user has confirmed.
+            launch {
+                gatedExecute(botId, action)
+            }
+        }
+        Log.i("Nexo", "Confirmed pending action for bot $botId")
+    }
+
+    /** Reject and clear the pending confirmation and held action for [botId]. */
+    fun rejectPendingAction(botId: String) {
+        pendingActions.remove(botId)
+        store.setPendingConfirmation(botId, null)
+        userConfirmedFlags[botId] = false
+        Log.i("Nexo", "Rejected pending action for bot $botId")
+    }
+
+    /** Emergency-stop a single bot: all autonomous actions are denied until cleared. */
+    suspend fun emergencyStop(botId: String) {
+        store.setEmergencyStop(botId, stopped = true)
+        store.setPendingConfirmation(botId, null)
+        brains[botId]?.executor?.let { it.stop() }
+        Log.w("Nexo", "Emergency STOP for bot $botId")
+    }
+
+    /** Emergency-stop every running bot. */
+    suspend fun emergencyStopAll() {
+        brains.keys.toList().forEach { emergencyStop(it) }
+        Log.w("Nexo", "Emergency STOP for all bots")
+    }
+
+    /** Clear emergency stop for a single bot, allowing autonomous actions to resume. */
+    fun clearEmergencyStop(botId: String) {
+        store.setEmergencyStop(botId, stopped = false)
+        Log.i("Nexo", "Cleared emergency stop for bot $botId")
+    }
+
+    /**
+     * Fail-closed gate for an [LlmAction]: plan → safety assess → gate → execute.
+     *
+     * Returns without executing if any check fails (DENIED / AWAITING_CONFIRMATION /
+     * ENGINE_NOT_READY). Consequential actions that need confirmation are stored
+     * in [BotWorldStateStore.pendingConfirmationAction] and await
+     * [confirmPendingAction] / [rejectPendingAction].
+     */
+    private suspend fun gatedExecute(botId: String, action: LlmAction) {
+        val brain = brains[botId] ?: return
+        val state = store.stateFor(botId)
+        val nowMs = System.currentTimeMillis()
+
+        // Manual override: autonomous actions yield while the user is driving.
+        if (state.manualControlActiveUntilMs > nowMs) {
+            store.recordDecision(botId, DecisionEntry(
+                source = "gate",
+                observation = "manual override active",
+                action = "yield: manual_override_active",
+            ))
+            return
+        }
+
+        // Safety assessment (fail-closed).
+        val assessment = safetyMonitor.assess(
+            sessionClosed = !brainRunnerConnected(botId),
+            worldSpawned = state.worldReady,
+            position = state.position,
+            lastPositionAtMs = state.lastPositionAtMs,
+            safetyHold = state.safetyHold,
+            emergencyStopped = state.emergencyStopped,
+            health = state.health,
+            manualOverrideActive = state.manualControlActiveUntilMs > nowMs,
+            nowMs = nowMs,
+        )
+        store.setSafetyBlockers(botId, assessment.blockers)
+        if (!assessment.safe) {
+            store.recordDecision(botId, DecisionEntry(
+                source = "gate",
+                observation = "unsafe: ${assessment.blockers.joinToString(",")}",
+                action = "yield: ${assessment.blockers.joinToString(",")}",
+            ))
+            return
+        }
+
+        // Plan the action through the deterministic planner.
+        val plan = GameplayPlanner.plan(GameplayPlanner.VERSION, actionName(action), actionTarget(action))
+
+        // Build gate context from available state.
+        val context = GameplayActionGate.GateContext(
+            connected = isRunning(botId),
+            authenticated = authManager?.getCurrentTokens != null,
+            worldReady = state.worldReady,
+            userConfirmed = userConfirmedFlags.remove(botId) ?: false, // consume one-shot confirmation
+            emergencyStopped = state.emergencyStopped,
+            manualOverrideActive = state.manualControlActiveUntilMs > nowMs,
+        )
+
+        val decision = GameplayActionGate.evaluate(plan, context)
+        when (decision) {
+            GameplayActionGate.Decision.DENIED -> {
+                store.recordDecision(botId, DecisionEntry(
+                    source = "gate",
+                    observation = "plan denied: ${plan.message}",
+                    action = "denied: ${plan.action}",
+                ))
+            }
+            GameplayActionGate.Decision.AWAITING_CONFIRMATION -> {
+                // Hold the actual action so it can be executed after user confirmation.
+                pendingActions[botId] = action
+                store.setPendingConfirmation(botId, "${plan.action}:${plan.target}")
+                store.recordDecision(botId, DecisionEntry(
+                    source = "gate",
+                    observation = "consequential action awaits confirmation",
+                    action = "awaiting_confirmation: ${plan.action}",
+                ))
+            }
+            GameplayActionGate.Decision.ENGINE_NOT_READY -> {
+                store.recordDecision(botId, DecisionEntry(
+                    source = "gate",
+                    observation = "engine not ready (connected/auth/worldReady/manualOverride)",
+                    action = "yield: engine_not_ready",
+                ))
+            }
+            GameplayActionGate.Decision.ELIGIBLE -> {
+                dispatchAction(brain.executor, action)
+                store.recordDecision(botId, DecisionEntry(
+                    source = "external",
+                    observation = "gate eligible",
+                    action = "executed: ${actionToString(action)}",
+                ))
+            }
+        }
+    }
+
+    /** Whether a session is currently connected for [botId] (brain running ⇒ connected). */
+    private fun brainRunnerConnected(botId: String): Boolean = isRunning(botId)
+
+    /** Map an [LlmAction] to a planner action name. */
+    private fun actionName(action: LlmAction): String = when (action) {
+        is LlmAction.Say -> "say"
+        is LlmAction.WalkTo -> "walk_to"
+        is LlmAction.Follow -> "follow"
+        is LlmAction.LookAt -> "look_at"
+        LlmAction.Jump -> "jump"
+        is LlmAction.Interact -> "interact"
+        is LlmAction.Attack -> "attack"
+        LlmAction.Idle -> "idle"
+    }
+
+    /** Map an [LlmAction] to a planner target string. */
+    private fun actionTarget(action: LlmAction): String = when (action) {
+        is LlmAction.Say -> action.text
+        is LlmAction.WalkTo -> "${action.x},${action.y},${action.z}"
+        is LlmAction.Follow -> action.name
+        is LlmAction.LookAt -> "${action.x},${action.y},${action.z}"
+        LlmAction.Jump -> ""
+        is LlmAction.Interact -> action.entityId.toString()
+        is LlmAction.Attack -> action.entityId.toString()
+        LlmAction.Idle -> ""
+    }
+
+    /** Dispatch an already-gated [LlmAction] to the executor. */
+    private suspend fun dispatchAction(executor: BotActionExecutor, action: LlmAction) = withContext(coroutineContext) {
+        when (action) {
+            is LlmAction.Say -> launch { executor.say(action.text) }
+            is LlmAction.WalkTo -> launch { executor.walkToward(action.x, action.y, action.z) }
+            is LlmAction.Follow -> launch { executor.followPlayer(action.name) }
+            is LlmAction.LookAt -> launch { executor.lookAt(action.x, action.y, action.z) }
+            LlmAction.Jump -> launch { executor.jump() }
+            is LlmAction.Interact -> launch { executor.interact(action.entityId) }
+            is LlmAction.Attack -> launch { executor.attack(action.entityId) }
+            LlmAction.Idle -> { /* do nothing */ }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -163,7 +344,8 @@ class BotBrainRunner private constructor(
             store: BotWorldStateStore,
             context: Context,
             configStore: AiBrainConfigStore,
+            authManager: AuthManager? = null,
         ): BotBrainRunner =
-            BotBrainRunner(botClient, store, context, configStore)
+            BotBrainRunner(botClient, store, context, configStore, authManager)
     }
 }

@@ -32,10 +32,8 @@ import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils
 import org.cloudburstmc.protocol.common.PacketSignal
 import org.cloudburstmc.protocol.common.util.VarInts
-import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.security.KeyPair
-import java.security.interfaces.RSAPublicKey
 import java.util.UUID
 import java.util.concurrent.ThreadLocalRandom
 
@@ -69,8 +67,8 @@ class RakNetBedrockTransport : BedrockTransport {
     /** Buffered inbound Bedrock packets received from the RakNet session. */
     private val inboundPacketChannel = KafkaChannel<BedrockPacket>(KafkaChannel.UNLIMITED)
 
-    /** Local key pair used for offline/self-signed certificate chain payloads. */
-    private val keyPair: KeyPair = java.security.KeyPairGenerator.getInstance("RSA").generateKeyPair()
+    /** Local EC key pair used for offline/self-signed certificate chain payloads and ECDH key agreement. */
+    private lateinit var keyPair: KeyPair
 
     override suspend fun connect(connectInfo: ConnectInfo): BotConnectionResult = withContext(Dispatchers.IO) {
         require(connectInfo.host.isNotEmpty() && connectInfo.port in 1..65535) {
@@ -79,6 +77,10 @@ class RakNetBedrockTransport : BedrockTransport {
 
         try {
             group = NioEventLoopGroup(1)
+
+            // EC keypair for ECDH — EncryptionUtils class loading may do a blocking
+            // HTTPS GET, so keep it off the main thread (we're already on Dispatchers.IO).
+            keyPair = EncryptionUtils.createKeyPair()
 
             var sessionRef: BedrockClientSession? = null
 
@@ -147,16 +149,19 @@ class RakNetBedrockTransport : BedrockTransport {
         // 3. Send LoginPacket with CertificateChainPayload / TokenPayload / offline self-signed JWT.
         val loginPacket = LoginPacket().apply {
             protocolVersion = codec.protocolVersion
-            // Build an offline self-signed auth payload when no certificate chain is provided.
             if (connectInfo.certificateChain != null) {
                 authPayload = CertificateChainPayload(
                     listOf(connectInfo.certificateChain!!),
                     AuthType.FULL
                 )
                 clientJwt = connectInfo.mctoken
+            } else if (connectInfo.multiplayerToken != null) {
+                // Modern TokenPayload login (RakNet auth payload).
+                authPayload = TokenPayload(connectInfo.multiplayerToken, AuthType.FULL)
+                clientJwt = connectInfo.multiplayerToken
             } else {
                 // Offline self-signed JWT login.
-                val selfSignedJwt = buildSelfSignedJwt()
+                val selfSignedJwt = BedrockJwtHelpers.buildSelfSignedJwt(keyPair)
                 authPayload = TokenPayload(selfSignedJwt, AuthType.SELF_SIGNED)
                 clientJwt = selfSignedJwt
             }
@@ -169,15 +174,12 @@ class RakNetBedrockTransport : BedrockTransport {
             throw IllegalStateException("Expected ServerToClientHandshakePacket, got ${handshake.javaClass.name}")
         }
 
-        // 5. Derive encryption key and enable encryption.
-        // EncryptionUtils static initializer performs a blocking HTTPS GET — never load on main thread.
+        // 5. Derive encryption key from the server's ephemeral EC public key (x5u in the JWT
+        // header) and the salt from the JWT payload, then enable encryption on the session.
         withContext(Dispatchers.IO) {
-            val remotePublicKey = parseRemotePublicKey(handshake.jwt)
-            val secretKey = EncryptionUtils.getSecretKey(
-                keyPair.private,
-                remotePublicKey,
-                handshake.jwt.toByteArray(Charsets.UTF_8)
-            )
+            val remotePublicKey = BedrockJwtHelpers.parseRemotePublicKey(handshake.jwt)
+            val salt = BedrockJwtHelpers.parseSaltFromJwt(handshake.jwt)
+            val secretKey = EncryptionUtils.getSecretKey(keyPair.private, remotePublicKey, salt)
             session?.enableEncryption(secretKey)
         }
 
@@ -190,27 +192,6 @@ class RakNetBedrockTransport : BedrockTransport {
         if (startGame !is StartGamePacket) {
             throw IllegalStateException("Expected StartGamePacket, got ${startGame.javaClass.name}")
         }
-    }
-
-    /** Build a minimal offline self-signed JWT for the login payload. */
-    private fun buildSelfSignedJwt(): String {
-        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".toByteArray())
-        val payload = base64Url("{\"sub\":\"${UUID.randomUUID()}\",\"iss\":\"Nexo\"}".toByteArray())
-        val signingInput = "$header.$payload"
-        val signature = sign(rsaSign(signingInput.toByteArray()))
-        return "$signingInput.$signature"
-    }
-
-    private fun base64Url(data: ByteArray): String = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(data)
-
-    private fun sign(data: ByteArray): String = base64Url(data) // placeholder; real impl uses keyPair.private
-
-    private fun rsaSign(data: ByteArray): ByteArray = data // placeholder; real impl uses keyPair.private
-
-    private fun parseRemotePublicKey(jwt: String): RSAPublicKey {
-        // Extract the remote public key from the handshake JWT. For offline/self-signed
-        // login, fall back to our own public key.
-        return keyPair.public as RSAPublicKey
     }
 
     override suspend fun disconnect() = withContext(Dispatchers.IO) {

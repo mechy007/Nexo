@@ -2,14 +2,29 @@ package com.nexo.app.runtime
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
+import com.google.gson.JsonParser
 import com.nexo.app.ai.AiBrainConfigStore
 import com.nexo.app.ai.BotBrainRunner
+import com.nexo.app.ai.LocalWebSocketBridge
 import com.nexo.app.bot.BotWorldStateStore
 import com.nexo.app.network.BedrockBotClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/** Shared WebSocket bridge state (enabled + port). */
+data class WsBridgeState(val enabled: Boolean, val port: Int)
 
 /**
  * Shared runtime holding the single instances of [BedrockBotClient], [BotWorldStateStore],
  * and [BotBrainRunner] used by both [BotForegroundService] and [NexoController].
+ *
+ * Also owns the single [LocalWebSocketBridge] on port 8765 so the UI and the foreground
+ * service operate on one bridge instance — no duplicate port binds, no split-brain.
  *
  * Initialize once from [NexoApplication.onCreate] (or from the service/controller
  * as a fallback) so the UI and the foreground service operate on the same bot
@@ -28,9 +43,34 @@ object NexoRuntime {
     lateinit var brainRunner: BotBrainRunner
         private set
 
+    /** The single LocalWebSocketBridge shared by the UI and the foreground service. */
+    lateinit var wsBridge: LocalWebSocketBridge
+        private set
+
+    /** Coroutine scope for launching suspending work from the WebSocket bridge callback. */
+    private val wsBridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /** Shared WebSocket bridge state. */
+    private val _wsBridgeState = MutableStateFlow(WsBridgeState(false, 8765))
+    val wsBridgeState: StateFlow<WsBridgeState> = _wsBridgeState
+
     /** Whether [init] has been called. */
     val isInitialized: Boolean
         get() = ::botClient.isInitialized
+
+    /** Create a bridge on [port] whose callback routes valid botId JSON commands to the brain runner. */
+    private fun createWsBridge(port: Int): LocalWebSocketBridge =
+        LocalWebSocketBridge.create(port) { command ->
+            val botId = JsonParser.parseString(command)
+                .asJsonObject.get("botId")?.asString.orEmpty()
+            if (botId.isNotEmpty()) {
+                wsBridgeScope.launch {
+                    brainRunner.executeExternal(botId, command)
+                }
+            } else {
+                Log.w("Nexo", "WebSocket command missing botId: $command")
+            }
+        }
 
     /**
      * Initialize the shared runtime from an Android [Context]. Safe to call multiple
@@ -47,6 +87,39 @@ object NexoRuntime {
             appContext,
             AiBrainConfigStore(appContext),
         )
+        // Single bridge instance, shared by NexoController (UI) and BotForegroundService.
+        wsBridge = createWsBridge(8765)
+    }
+
+    /** Start the shared WebSocket bridge on [port] (default 8765). */
+    suspend fun startWsBridge(port: Int = 8765) {
+        val current = _wsBridgeState.value
+        if (current.enabled && current.port != port) {
+            // Rebinding to a different port: stop, recreate, start.
+            wsBridge.stop()
+            wsBridge = createWsBridge(port)
+        } else if (!current.enabled) {
+            wsBridge = createWsBridge(port)
+        }
+        wsBridge.start()
+        _wsBridgeState.value = WsBridgeState(true, port)
+    }
+
+    /** Stop the shared WebSocket bridge. */
+    suspend fun stopWsBridge() {
+        wsBridge.stop()
+        _wsBridgeState.value = WsBridgeState(false, _wsBridgeState.value.port)
+    }
+
+    /** Change the bridge port, restarting if it is currently enabled. */
+    suspend fun setWsPort(port: Int) {
+        val current = _wsBridgeState.value
+        if (current.enabled) {
+            wsBridge.stop()
+            wsBridge = createWsBridge(port)
+            wsBridge.start()
+        }
+        _wsBridgeState.value = current.copy(port = port)
     }
 }
 

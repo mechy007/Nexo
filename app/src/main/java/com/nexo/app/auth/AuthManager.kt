@@ -4,8 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.JsonObject
 import com.nexo.app.model.AppConfig
+import com.nexo.app.model.DeviceCodeInfo
 import com.nexo.app.model.RealmsWorld
+import com.nexo.app.model.XboxLoginError
+import com.nexo.app.model.XboxLoginErrorKind
 import com.nexo.app.model.XboxLoginInfo
+import com.nexo.app.model.XboxLoginPhase
 import com.nexo.app.model.XboxTokens
 import net.lenni0451.commons.httpclient.HttpClient
 import net.raphimc.minecraftauth.MinecraftAuth
@@ -19,9 +23,139 @@ import net.raphimc.minecraftauth.msa.model.MsaToken
 import net.raphimc.minecraftauth.msa.service.impl.DeviceCodeMsaAuthService
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import java.util.regex.Pattern
+
+private val XSTS_NO_XBOX_PROFILE = Pattern.compile("2148916233")
+private val XSTS_REGION_BLOCKED = Pattern.compile("2148916235")
+private val XSTS_ADULT_VERIFICATION = Pattern.compile("214891623[67]")
+private val XSTS_CHILD_ACCOUNT = Pattern.compile("2148916238")
+private val CODE_EXPIRED = Pattern.compile("(device[_ ]?code|user[_ ]?code|code).*expired|expired.*code|expired_token", Pattern.CASE_INSENSITIVE)
+private val NETWORK_ERROR = Pattern.compile("ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|network", Pattern.CASE_INSENSITIVE)
+private val XBOX_CODE = Pattern.compile("\\b214\\d{7}\\b")
+
+/**
+ * Classify any Xbox Live / XSTS failure into a safe [XboxLoginErrorKind]. The
+ * returned message is fixed text safe to show in the UI or log; the raw cause
+ * (which may contain tokens or XSTS bodies) is preserved as the cause and must
+ * never be logged verbatim.
+ */
+fun classifyLoginError(cause: Throwable?): XboxLoginError {
+    if (cause is CancellationException) {
+        return XboxLoginError(XboxLoginErrorKind.Cancelled, "Sign-in was cancelled.", cause)
+    }
+    val text = describe(cause)
+    val kind = when {
+        XSTS_NO_XBOX_PROFILE.matcher(text).find() -> XboxLoginErrorKind.NoXboxProfile
+        XSTS_REGION_BLOCKED.matcher(text).find() -> XboxLoginErrorKind.RegionBlocked
+        XSTS_ADULT_VERIFICATION.matcher(text).find() -> XboxLoginErrorKind.AdultVerification
+        XSTS_CHILD_ACCOUNT.matcher(text).find() -> XboxLoginErrorKind.ChildAccount
+        CODE_EXPIRED.matcher(text).find() -> XboxLoginErrorKind.CodeExpired
+        NETWORK_ERROR.matcher(text).find() -> XboxLoginErrorKind.Network
+        else -> XboxLoginErrorKind.Unknown
+    }
+    return XboxLoginError(kind, kind.friendlyMessage(), cause)
+}
+
+/** Friendly message for an error kind, safe to display. */
+private fun XboxLoginErrorKind.friendlyMessage(): String = when (this) {
+    XboxLoginErrorKind.InteractiveRequired -> "Sign-in is required."
+    XboxLoginErrorKind.Cancelled -> "Sign-in was cancelled."
+    XboxLoginErrorKind.CodeExpired -> "The sign-in code expired. Start sign-in again."
+    XboxLoginErrorKind.NoXboxProfile -> "This Microsoft account has no Xbox profile. Create one at xbox.com, then try again."
+    XboxLoginErrorKind.ChildAccount -> "This is a child account. An adult must add it to a Microsoft family group before it can play online."
+    XboxLoginErrorKind.RegionBlocked -> "Xbox Live is not available in this account's region."
+    XboxLoginErrorKind.AdultVerification -> "This account needs adult verification before it can use Xbox Live."
+    XboxLoginErrorKind.Network -> "Network problem while contacting Microsoft. Check the connection and retry."
+    XboxLoginErrorKind.Unknown -> "Xbox sign-in failed."
+}
+
+/** Extract a safe description of a throwable without logging its raw body. */
+private fun describe(cause: Throwable?): String {
+    if (cause == null) return "unknown error"
+    if (cause.message != null) return cause.message!!
+    return cause::class.simpleName ?: "unknown error"
+}
+
+/** Extract a numeric Xbox XErr code from an error, if present. */
+fun extractXboxCode(cause: Throwable?): String? {
+    if (cause == null) return null
+    val text = describe(cause)
+    val m = XBOX_CODE.matcher(text)
+    return if (m.find()) m.group(0) else null
+}
+
+/**
+ * Validate a Microsoft device-code URI and user code. Mirrors MinePilot-AI's
+ * `deviceCodeStatus`: HTTPS only, microsoft.com/www.microsoft.com host, /link
+ * or /devicelogin path, and an alphanumeric userCode of 4-16 chars.
+ *
+ * Returns a [DeviceCodeInfo] safe to display, or throws [IllegalArgumentException]
+ * if the URI/userCode is unexpected.
+ */
+fun validateDeviceCodeUri(verificationUri: String, userCode: String?): DeviceCodeInfo {
+    if (verificationUri.isBlank()) throw IllegalArgumentException("Missing verification URI")
+    try {
+        val url = java.net.URI(verificationUri)
+        if (url.scheme != "https") throw IllegalArgumentException("Non-HTTPS verification URI")
+        if (url.userInfo != null) throw IllegalArgumentException("Verification URI has user info")
+        val host = url.host ?: ""
+        if (host != "microsoft.com" && host != "www.microsoft.com") {
+            throw IllegalArgumentException("Unexpected verification host: $host")
+        }
+        val path = (url.path ?: "").lowercase()
+        if (path != "/link" && path != "/devicelogin") {
+            throw IllegalArgumentException("Unexpected verification path: $path")
+        }
+    } catch (e: IllegalArgumentException) {
+        throw e
+    } catch (e: Exception) {
+        throw IllegalArgumentException("Malformed verification URI: $verificationUri")
+    }
+    if (userCode.isNullOrBlank() || !Pattern.compile("^[A-Z0-9-]{4,16}$", Pattern.CASE_INSENSITIVE).matcher(userCode!!).matches()) {
+        throw IllegalArgumentException("Unexpected user code")
+    }
+    return DeviceCodeInfo(
+        userCode = userCode!!,
+        verificationUri = verificationUri,
+        message = null,
+    )
+}
+
+/**
+ * Build the Xbox Live XBL3.0 authorization header from a UHS (user hash) and
+ * token: `XBL3.0 x={uhs};{token}`. Used to authenticate Xbox Live calls
+ * (PeopleHub, Profile, Presence, MPSD).
+ */
+fun xbl3AuthHeader(uhs: String, token: String): String = "XBL3.0 x=$uhs;$token"
+
+/**
+ * Extract the Xbox Live XUID and gamertag from persisted [XboxTokens]. Returns
+ * null for either field when unavailable. Safe to log (no tokens).
+ */
+fun extractXboxIdentity(tokens: XboxTokens): Pair<String?, String?> = Pair(tokens.xuid, tokens.gamertag)
+
+/**
+ * Verify that a Bedrock identity (from the certificate chain / multiplayer
+ * token) matches the Xbox Live profile identity (XUID + gamertag). Returns true
+ * only when both XUID and gamertag agree.
+ */
+fun verifyBedrockIdentity(xboxXuid: String?, xboxGamertag: String?,
+                          bedrockXuid: String?, bedrockGamertag: String?): Boolean {
+    if (xboxXuid == null || xboxXuid.isBlank() || !Pattern.compile("^\\d{1,20}$").matcher(xboxXuid).matches()) {
+        return false
+    }
+    if (bedrockXuid == null || bedrockXuid != xboxXuid) return false
+    if (xboxGamertag == null || xboxGamertag.isBlank()) return false
+    if (bedrockGamertag == null || bedrockGamertag != xboxGamertag) return false
+    return true
+}
 
 /**
  * Result of an authentication attempt.
@@ -111,24 +245,30 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
         pendingDeviceCode = deviceCode
         deviceCodeService = service
 
+        // Validate the device-code URI and user code before returning them to the UI.
+        validateDeviceCodeUri(deviceCode.verificationUri, deviceCode.userCode)
+
         XboxLoginInfo(
             deviceCode = deviceCode.deviceCode,
             userCode = deviceCode.userCode,
             verificationUri = deviceCode.verificationUri,
             expiresIn = deviceCode.expireTimeMs - System.currentTimeMillis(),
-            interval = deviceCode.intervalMs
+            interval = deviceCode.intervalMs,
+            deviceCodeInfo = DeviceCodeInfo(
+                userCode = deviceCode.userCode,
+                verificationUri = deviceCode.verificationUri,
+            ),
         )
     }
 
     override suspend fun completeDeviceCodeLogin(deviceCode: String): XboxTokens = withContext(Dispatchers.IO) {
         val dc = pendingDeviceCode
-            ?: run {
-                val service = DeviceCodeMsaAuthService(httpClient, defaultAppConfig) { }
-                val code = service.requestDeviceCode()
-                deviceCodeService = service
-                pendingDeviceCode = code
-                code
-            }
+            ?: throw IllegalStateException("No pending device-code flow. Call startDeviceCodeLogin first.")
+
+        // Validate the caller-supplied device code against the pending flow.
+        if (dc.deviceCode != deviceCode && dc.userCode != deviceCode) {
+            throw IllegalStateException("Device code does not match the pending sign-in flow.")
+        }
 
         val msaToken = deviceCodeService!!.getToken(dc)
         val mgr = BedrockAuthManager.create(httpClient, gameVersion).login(msaToken)
@@ -142,12 +282,9 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
     override suspend fun refreshTokens(refreshToken: String): XboxTokens = withContext(Dispatchers.IO) {
         val mgr = BedrockAuthManager.create(httpClient, gameVersion).login(refreshToken)
         _authManager = mgr
-        val msaToken = mgr.msaToken.getUpToDate()
-        XboxTokens(
-            accessToken = msaToken.accessToken,
-            refreshToken = msaToken.refreshToken ?: "",
-            expiresAtMs = msaToken.expireTimeMs,
-        )
+        // Preserve all Xbox / Bedrock tokens (xboxLiveToken, userHash, gamertag, xuid,
+        // mctoken, multiplayerToken) instead of dropping them.
+        tokensFromManager(mgr)
     }
 
     override suspend fun listRealmsWorlds(accessToken: String): List<RealmsWorld> = withContext(Dispatchers.IO) {
@@ -194,9 +331,30 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
     private fun tokensFromManager(mgr: BedrockAuthManager): XboxTokens {
         val msaToken = mgr.msaToken.getCached() ?: mgr.msaToken.getUpToDate()
         val xstsToken = mgr.xboxLiveXstsToken.getCached() ?: mgr.xboxLiveXstsToken.getUpToDate()
-        val profile = mgr.xboxUserProfile.getCached()
-        val multiplayerToken = mgr.minecraftMultiplayerToken.getCached()
+        val profile = mgr.xboxUserProfile.getCached() ?: mgr.xboxUserProfile.getUpToDate()
+        val multiplayerToken = mgr.minecraftMultiplayerToken.getCached() ?: mgr.minecraftMultiplayerToken.getUpToDate()
         val mcSession = mgr.minecraftSession.getCached() ?: mgr.minecraftSession.getUpToDate()
+        val certChain = mgr.minecraftCertificateChain.getCached()
+
+        val xuid = multiplayerToken?.xuid ?: profile?.id
+        val gamertag = profile?.settings?.get("Gamertag")
+
+        // Verify Bedrock identity matches the Xbox Live profile identity.
+        // minecraftCertificateChain may not be populated when only minecraftMultiplayerToken
+        // was fetched; in that case compare multiplayerToken.xuid with profile.id instead
+        // so real logins don't crash with "Bedrock and Xbox Live identities differ".
+        if (certChain != null) {
+            if (!verifyBedrockIdentity(
+                    xuid, gamertag,
+                    certChain.identityXuid, certChain.identityDisplayName)) {
+                throw IllegalStateException("Bedrock and Xbox Live identities differ")
+            }
+        } else {
+            val profileId = profile?.id
+            if (multiplayerToken?.xuid != null && profileId != null && multiplayerToken.xuid != profileId) {
+                throw IllegalStateException("Bedrock and Xbox Live identities differ")
+            }
+        }
 
         return XboxTokens(
             accessToken = msaToken.accessToken,
@@ -205,8 +363,8 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
             xboxLiveToken = xstsToken?.token,
             xboxLiveExpiresAtMs = xstsToken?.expireTimeMs ?: 0L,
             userHash = xstsToken?.userHash,
-            gamertag = profile?.settings?.get("Gamertag"),
-            xuid = multiplayerToken?.xuid,
+            gamertag = gamertag,
+            xuid = xuid,
             mctoken = mcSession.authorizationHeader,
             multiplayerToken = multiplayerToken?.token,
         )
@@ -231,6 +389,13 @@ class AuthManager(
     private val listeners = mutableListOf<AuthListener>()
     private var currentTokens: XboxTokens? = null
 
+    private val _loginPhase = MutableStateFlow<XboxLoginPhase>(XboxLoginPhase.SignedOut)
+    /** Current device-code login phase, observed by the UI. */
+    val loginPhase: kotlinx.coroutines.flow.StateFlow<XboxLoginPhase> = _loginPhase.asStateFlow()
+    private val _loginError = MutableStateFlow<XboxLoginError?>(null)
+    /** Last classified login error (safe message only — never tokens). */
+    val loginError: kotlinx.coroutines.flow.StateFlow<XboxLoginError?> = _loginError.asStateFlow()
+
     fun addListener(listener: AuthListener) = listeners.add(listener)
     fun removeListener(listener: AuthListener) = listeners.remove(listener)
 
@@ -249,6 +414,7 @@ class AuthManager(
             currentTokens = extractTokens()
             if (currentTokens != null) {
                 notifyAuthenticated(currentTokens!!)
+                _loginPhase.value = XboxLoginPhase.SignedIn
             }
             return@withContext
         }
@@ -256,6 +422,7 @@ class AuthManager(
         currentTokens = tokenStorage.loadTokens()
         if (currentTokens != null) {
             notifyAuthenticated(currentTokens!!)
+            _loginPhase.value = XboxLoginPhase.SignedIn
         }
     }
 
@@ -266,10 +433,16 @@ class AuthManager(
      */
     suspend fun beginLogin(): AuthResult = withContext(dispatcher) {
         return@withContext try {
+            _loginPhase.value = XboxLoginPhase.SigningIn
+            _loginError.value = null
             val loginInfo = adapter.startDeviceCodeLogin(config.xboxClientId)
+            _loginPhase.value = XboxLoginPhase.AwaitingCode
             AuthResult.InProgress(loginInfo)
         } catch (e: Exception) {
-            AuthResult.Failure(e)
+            val classified = classifyLoginError(e)
+            _loginPhase.value = XboxLoginPhase.Failed
+            _loginError.value = classified
+            AuthResult.Failure(classified, retryable = classified.kind == XboxLoginErrorKind.Network)
         }
     }
 
@@ -280,6 +453,8 @@ class AuthManager(
      */
     suspend fun completeLogin(deviceCode: String): AuthResult = withContext(dispatcher) {
         return@withContext try {
+            _loginPhase.value = XboxLoginPhase.SigningIn
+            _loginError.value = null
             val tokens = adapter.completeDeviceCodeLogin(deviceCode)
             currentTokens = tokens
             tokenStorage.saveTokens(tokens)
@@ -287,10 +462,14 @@ class AuthManager(
             if (json != null) {
                 tokenStorage.saveAuthJson(json.toString())
             }
+            _loginPhase.value = XboxLoginPhase.SignedIn
             notifyAuthenticated(tokens)
             AuthResult.Success(tokens)
         } catch (e: Exception) {
-            AuthResult.Failure(e)
+            val classified = classifyLoginError(e)
+            _loginPhase.value = XboxLoginPhase.Failed
+            _loginError.value = classified
+            AuthResult.Failure(classified, retryable = classified.kind == XboxLoginErrorKind.Network)
         }
     }
 
@@ -338,6 +517,8 @@ class AuthManager(
         currentTokens = null
         tokenStorage.clearTokens()
         tokenStorage.clearAuthJson()
+        _loginPhase.value = XboxLoginPhase.SignedOut
+        _loginError.value = null
         notifySignedOut()
     }
 
@@ -354,6 +535,8 @@ class AuthManager(
         currentTokens = null
         tokenStorage.clearTokens()
         tokenStorage.clearAuthJson()
+        _loginPhase.value = XboxLoginPhase.SignedOut
+        _loginError.value = null
         notifySignedOut()
         AuthResult.OfflineAccount
     }

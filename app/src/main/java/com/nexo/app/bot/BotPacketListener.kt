@@ -97,6 +97,7 @@ class BotPacketListener private constructor(
     private fun onStartGame(packet: StartGamePacket) {
         val pos = packet.playerPosition.toVec3()
         val rotation = packet.rotation
+        val now = System.currentTimeMillis()
         store.update(botId) { state ->
             state.copy(
                 entityId = packet.uniqueEntityId,
@@ -106,7 +107,9 @@ class BotPacketListener private constructor(
                 pitch = if (rotation != null) rotation.y else 0f,
                 dimension = packet.dimensionId.toString(),
                 gameMode = packet.playerGameType?.name?.lowercase() ?: "survival",
-                updatedAtMs = System.currentTimeMillis(),
+                worldReady = true,
+                lastPositionAtMs = now,
+                updatedAtMs = now,
             )
         }
         store.recordDecision(botId, DecisionEntry(
@@ -120,6 +123,7 @@ class BotPacketListener private constructor(
     private fun onMovePlayer(packet: MovePlayerPacket) {
         val pos = packet.position.toVec3()
         val rotation = packet.rotation
+        val now = System.currentTimeMillis()
         val current = store.stateFor(botId)
         if (packet.runtimeEntityId == current.runtimeEntityId) {
             store.update(botId) { state ->
@@ -127,7 +131,8 @@ class BotPacketListener private constructor(
                     position = pos,
                     yaw = if (rotation != null) rotation.x else state.yaw,
                     pitch = if (rotation != null) rotation.y else state.pitch,
-                    updatedAtMs = System.currentTimeMillis(),
+                    lastPositionAtMs = now,
+                    updatedAtMs = now,
                 )
             }
         } else {
@@ -186,14 +191,14 @@ class BotPacketListener private constructor(
     }
 
     private fun onRemoveEntity(packet: RemoveEntityPacket) {
-        val runtimeId = packet.uniqueEntityId
-        if (runtimeId == 0L) return
+        // RemoveEntityPacket only carries the unique entity id, while nearbyEntities is
+        // keyed by runtime entity id — match either key or the stored unique id.
+        val uniqueId = packet.uniqueEntityId
+        if (uniqueId == 0L) return
         store.update(botId) { state ->
-            val entities = state.nearbyEntities.toMutableMap()
-            entities.remove(runtimeId)
-            state.copy(nearbyEntities = entities)
+            state.copy(nearbyEntities = removeEntityFromMap(state.nearbyEntities, uniqueId))
         }
-        broadcastEvent("""{"type":"entity","botId":"$botId","action":"remove","runtimeEntityId":$runtimeId}""")
+        broadcastEvent("""{"type":"entity","botId":"$botId","action":"remove","entityId":$uniqueId}""")
     }
 
     private fun broadcastEvent(json: String) {
@@ -204,6 +209,18 @@ class BotPacketListener private constructor(
     fun stateFor(): BotWorldState = store.stateFor(botId)
 
     companion object {
+        /**
+         * Remove any tracked entity whose map key (runtime id) or stored unique
+         * entity id matches [uniqueEntityId].
+         */
+        internal fun removeEntityFromMap(
+            entities: Map<Long, EntityInfo>,
+            uniqueEntityId: Long,
+        ): Map<Long, EntityInfo> =
+            entities.filterNot { (runtimeId, info) ->
+                runtimeId == uniqueEntityId || info.entityId == uniqueEntityId
+            }
+
         /** Create and attach a listener for a session. */
         fun attach(
             botClient: BedrockBotClient,

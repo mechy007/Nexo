@@ -12,7 +12,6 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.nexo.app.ai.BotBrainRunner
-import com.nexo.app.ai.LocalWebSocketBridge
 import com.nexo.app.bot.BotWorldStateStore
 import com.nexo.app.model.AppConfig
 import com.nexo.app.model.FriendSession
@@ -63,11 +62,6 @@ class BotForegroundService : Service() {
     private val worldState: BotWorldStateStore by lazy { NexoRuntime.worldState }
     private val brainRunner: BotBrainRunner by lazy { NexoRuntime.brainRunner }
 
-    /** Local WebSocket bridge for external AI agents. */
-    private val wsBridge = LocalWebSocketBridge.create(8765) { command ->
-        onExternalCommand(command)
-    }
-
     private val serviceScopeJob = SupervisorJob()
     private val serviceScope = CoroutineScope(serviceScopeJob + Dispatchers.IO)
 
@@ -83,8 +77,6 @@ class BotForegroundService : Service() {
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK, "Nexo:BotForegroundService:wakeLock"
         ).apply { setReferenceCounted(false) }
-        // Start the local WebSocket bridge once the service is up.
-        serviceScope.launch { wsBridge.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -122,7 +114,7 @@ class BotForegroundService : Service() {
         // cancelling the service scope, so no shared runtime work survives.
         runBlocking {
             stopAllBots()
-            wsBridge.stop()
+            NexoRuntime.stopWsBridge()
         }
         serviceScopeJob.cancel()
         if (wakeLock.isHeld) {
@@ -151,7 +143,18 @@ class BotForegroundService : Service() {
         val port = intent.getIntExtra("port", 0)
         val friendXuid = intent.getStringExtra("friendXuid")
         val accessToken = intent.getStringExtra("accessToken")
+        val mctoken = intent.getStringExtra("mctoken")
+        val multiplayerToken = intent.getStringExtra("multiplayerToken")
+        val xboxLiveToken = intent.getStringExtra("xboxLiveToken")
+        val userHash = intent.getStringExtra("userHash")
+        val xuid = intent.getStringExtra("xuid")
+        val gamertag = intent.getStringExtra("gamertag")
         val realmsWorldId = intent.getLongExtra("realmsWorldId", -1)
+        val networkId = intent.getStringExtra("networkId")
+        val peerId = intent.getStringExtra("peerId")
+        val signallingProtocol = intent.getStringExtra("signallingProtocol")
+        val connectionType = intent.getIntExtra("connectionType", -1)
+        val worldNonce = intent.getStringExtra("worldNonce")
 
         // Register brain lifecycle callbacks BEFORE connecting so they fire
         // when the session actually connects (onConnected) or disconnects
@@ -177,22 +180,43 @@ class BotForegroundService : Service() {
                 }
             }
             "nethernet" -> {
-                if (friendXuid != null && accessToken != null) {
+                if (friendXuid != null && (accessToken != null || mctoken != null)) {
+                    val route = if (networkId != null && peerId != null && signallingProtocol != null && connectionType >= 0) {
+                        com.nexo.app.model.FriendWorldRoute(
+                            connectionType = connectionType,
+                            networkId = networkId,
+                            peerId = peerId,
+                            signallingProtocol = signallingProtocol,
+                        )
+                    } else null
                     val friend = FriendSession(
                         xuid = friendXuid,
                         gamertag = friendXuid,
                         titleId = "Minecraft",
                         deviceType = "Android",
                         joinInfo = friendXuid,
+                        route = route,
+                        worldNonce = worldNonce,
                     )
-                    val tokens = XboxTokens(accessToken = accessToken, refreshToken = "", expiresAtMs = 0)
+                    val tokens = XboxTokens(
+                        accessToken = accessToken ?: "",
+                        refreshToken = "",
+                        expiresAtMs = 0,
+                        xboxLiveToken = xboxLiveToken,
+                        xboxLiveExpiresAtMs = 0,
+                        userHash = userHash,
+                        gamertag = gamertag,
+                        xuid = xuid,
+                        mctoken = mctoken,
+                        multiplayerToken = multiplayerToken,
+                    )
                     botClient.connectNetherNet(sessionId, friend, tokens)
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()
                 }
             }
             "realms" -> {
-                if (realmsWorldId >= 0 && accessToken != null) {
+                if (realmsWorldId >= 0 && (accessToken != null || mctoken != null)) {
                     val world = RealmsWorld(
                         worldId = realmsWorldId,
                         name = "Realm $realmsWorldId",
@@ -201,7 +225,18 @@ class BotForegroundService : Service() {
                         joinEnabled = true,
                         lastModifiedMs = System.currentTimeMillis(),
                     )
-                    val tokens = XboxTokens(accessToken = accessToken, refreshToken = "", expiresAtMs = 0)
+                    val tokens = XboxTokens(
+                        accessToken = accessToken ?: "",
+                        refreshToken = "",
+                        expiresAtMs = 0,
+                        xboxLiveToken = xboxLiveToken,
+                        xboxLiveExpiresAtMs = 0,
+                        userHash = userHash,
+                        gamertag = gamertag,
+                        xuid = xuid,
+                        mctoken = mctoken,
+                        multiplayerToken = multiplayerToken,
+                    )
                     botClient.connectRealms(sessionId, world, tokens)
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()

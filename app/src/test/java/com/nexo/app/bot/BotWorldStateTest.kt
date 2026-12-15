@@ -94,4 +94,67 @@ class BotWorldStateTest {
     fun `Vec3 distanceTo zero for same point`() {
         assertThat(Vec3(1f, 2f, 3f).distanceTo(Vec3(1f, 2f, 3f))).isEqualTo(0f)
     }
+
+    // ------------------------------------------------------------------
+    // Safety / manual-override store helpers
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `setEmergencyStop toggles emergencyStopped`() {
+        val store = BotWorldStateStore()
+        store.setEmergencyStop("bot_1", true)
+        assertThat(store.stateFor("bot_1").emergencyStopped).isTrue()
+        store.setEmergencyStop("bot_1", false)
+        assertThat(store.stateFor("bot_1").emergencyStopped).isFalse()
+    }
+
+    @Test
+    fun `setSafetyHold toggles safetyHold`() {
+        val store = BotWorldStateStore()
+        store.setSafetyHold("bot_1", true)
+        assertThat(store.stateFor("bot_1").safetyHold).isTrue()
+        store.setSafetyHold("bot_1", false)
+        assertThat(store.stateFor("bot_1").safetyHold).isFalse()
+    }
+
+    @Test
+    fun `setManualOverride sets manualControlActiveUntilMs`() {
+        val store = BotWorldStateStore()
+        val future = System.currentTimeMillis() + 5000
+        store.setManualOverride("bot_1", future)
+        assertThat(store.stateFor("bot_1").manualControlActiveUntilMs).isEqualTo(future)
+        store.setManualOverride("bot_1", 0L)
+        assertThat(store.stateFor("bot_1").manualControlActiveUntilMs).isEqualTo(0L)
+    }
+
+    @Test
+    fun `setPendingConfirmation sets and clears pendingConfirmationAction`() {
+        val store = BotWorldStateStore()
+        store.setPendingConfirmation("bot_1", "mine:stone")
+        assertThat(store.stateFor("bot_1").pendingConfirmationAction).isEqualTo("mine:stone")
+        store.setPendingConfirmation("bot_1", null)
+        assertThat(store.stateFor("bot_1").pendingConfirmationAction).isNull()
+    }
+
+    @Test
+    fun `setSafetyBlockers replaces blockers`() {
+        val store = BotWorldStateStore()
+        store.setSafetyBlockers("bot_1", listOf("stale_position", "critical_health"))
+        assertThat(store.stateFor("bot_1").safetyBlockers)
+            .containsExactly("stale_position", "critical_health")
+        store.setSafetyBlockers("bot_1", emptyList())
+        assertThat(store.stateFor("bot_1").safetyBlockers).isEmpty()
+    }
+
+    @Test
+    fun `default state has safety fields disabled`() {
+        val state = BotWorldState()
+        assertThat(state.worldReady).isFalse()
+        assertThat(state.lastPositionAtMs).isEqualTo(0L)
+        assertThat(state.emergencyStopped).isFalse()
+        assertThat(state.safetyHold).isFalse()
+        assertThat(state.pendingConfirmationAction).isNull()
+        assertThat(state.manualControlActiveUntilMs).isEqualTo(0L)
+        assertThat(state.safetyBlockers).isEmpty()
+    }
 }

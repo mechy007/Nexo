@@ -42,4 +42,38 @@ object BotMovementMath {
         val len = Math.sqrt(dx.toDouble() * dx + dz.toDouble() * dz)
         return if (len > 0.0001) (dx / len).toFloat() to (dz / len).toFloat() else 0f to 0f
     }
+
+    /**
+     * Compute a single bounded movement step from `current` toward `target`.
+     *
+     * Moves at most `maxStep` blocks (3D Euclidean) toward the target; if the
+     * target is within `maxStep` the result is exactly `target`. Validates that
+     * `maxStep` is in (0f, 0.5f] and that all coordinates are finite, throwing
+     * [IllegalArgumentException] otherwise — never lets a runaway step reach the
+     * network. Mirrors MinePilot-AI's MovementExecutor bounding.
+     */
+    fun boundedStep(current: Vec3, target: Vec3, maxStep: Float = 0.25f): Vec3 {
+        if (!maxStep.isFinite() || maxStep <= 0f || maxStep > 0.5f) {
+            throw IllegalArgumentException("Unsafe movement step: $maxStep (must be in (0f, 0.5f])")
+        }
+        if (!current.x.isFinite() || !current.y.isFinite() || !current.z.isFinite() ||
+            !target.x.isFinite() || !target.y.isFinite() || !target.z.isFinite()) {
+            throw IllegalArgumentException("Non-finite movement coordinates: current=$current target=$target")
+        }
+
+        val dx = target.x - current.x
+        val dy = target.y - current.y
+        val dz = target.z - current.z
+        val distance = Math.sqrt(dx.toDouble() * dx + dy.toDouble() * dy + dz.toDouble() * dz).toFloat()
+
+        if (distance == 0f) return current
+        if (distance <= maxStep) return target
+
+        val ratio = maxStep / distance
+        return Vec3(
+            current.x + dx * ratio,
+            current.y + dy * ratio,
+            current.z + dz * ratio,
+        )
+    }
 }

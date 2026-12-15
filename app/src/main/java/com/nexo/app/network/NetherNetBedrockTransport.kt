@@ -48,9 +48,7 @@ import java.net.SocketAddress
 import java.net.URI
 import java.nio.ByteBuffer
 import java.security.KeyPair
-import java.security.KeyPairGenerator
-import java.security.interfaces.RSAPublicKey
-import java.util.UUID
+import javax.crypto.Cipher
 import java.util.zip.Deflater
 import java.util.zip.Inflater
 
@@ -90,8 +88,15 @@ class NetherNetBedrockTransport : BedrockTransport {
     /** Buffered inbound Bedrock packets received from the WebRTC data channel. */
     private val inboundPacketChannel = KotlinChannel<BedrockPacket>(KotlinChannel.UNLIMITED)
 
-    /** Local key pair used for offline/self-signed certificate chain payloads. */
-    private val keyPair: KeyPair = KeyPairGenerator.getInstance("RSA").generateKeyPair()
+    /** Local EC key pair used for offline/self-signed certificate chain payloads and ECDH key agreement. */
+    private val keyPair: KeyPair = EncryptionUtils.createKeyPair()
+
+    /** Cipher for encrypting outbound Bedrock frames after the handshake. */
+    private var outboundCipher: Cipher? = null
+    /** Cipher for decrypting inbound Bedrock frames after the handshake. */
+    private var inboundCipher: Cipher? = null
+    /** True once encryption has been negotiated (after ClientToServerHandshakePacket). */
+    private var encryptionEnabled = false
 
     /** Accumulator for multi-segment NetherNet messages. */
     private val segmentBuffers = mutableMapOf<Long, ByteArrayOutputStream>()
@@ -99,8 +104,11 @@ class NetherNetBedrockTransport : BedrockTransport {
     override suspend fun connect(connectInfo: ConnectInfo): BotConnectionResult = withContext(Dispatchers.IO) {
         try {
             val signaling = buildSignaling(connectInfo)
-            val networkId = connectInfo.friendXuid ?: connectInfo.realmsWorldId?.toString() ?: "nexo"
+            val networkId = connectInfo.networkId ?: connectInfo.friendXuid ?: connectInfo.realmsWorldId?.toString() ?: "nexo"
             val connectionId = System.currentTimeMillis()
+            // peerId (PmsgId) and worldNonce are available on ConnectInfo for
+            // JSON-RPC signaling addressing and Bedrock login payload binding.
+            Log.d("Nexo", "NetherNet connect: networkId=$networkId peerId=${connectInfo.peerId} nonce=${connectInfo.worldNonce}")
 
             // Get ICE servers from signaling, using the target network ID.
             val iceFut = signaling.connect(connectInfo.toSocketAddress(networkId))
@@ -172,6 +180,9 @@ class NetherNetBedrockTransport : BedrockTransport {
         // NetherNet signaling authenticates with the Minecraft session "MCToken ..." header.
         val mctoken = connectInfo.mctoken ?: connectInfo.accessToken ?: ""
         return when {
+            connectInfo.signallingProtocol == "jsonrpc" ->
+                // Address JSON-RPC signaling to the host's PmsgId (peerId).
+                NetherNetXboxRpcSignaling(connectInfo.peerId ?: connectInfo.networkId ?: "nexo", mctoken)
             connectInfo.realmsWorldId != null ->
                 NetherNetXboxRpcSignaling(mctoken)
             else ->
@@ -216,10 +227,22 @@ class NetherNetBedrockTransport : BedrockTransport {
     private fun onDataChannelMessage(bytes: ByteArray) {
         if (bytes.isEmpty()) return
 
+        // Decrypt inbound frames once encryption has been negotiated.
+        val decrypted = if (encryptionEnabled) {
+            inboundCipher?.let { cipher ->
+                try {
+                    cipher.doFinal(bytes)
+                } catch (e: Exception) {
+                    Log.w("Nexo", "Failed to decrypt inbound frame", e)
+                    bytes
+                }
+            } ?: bytes
+        } else bytes
+
         // NetherNet frames each Netty ByteBuf with a 1-byte reverse segment count prefix.
         // Prefix byte: (segments - 1 - i), where 0 = final segment.
-        val prefix = (bytes[0].toInt() and 0xFF)
-        val payload = bytes.copyOfRange(1, bytes.size)
+        val prefix = (decrypted[0].toInt() and 0xFF)
+        val payload = decrypted.copyOfRange(1, decrypted.size)
 
         // Accumulate multi-segment messages until we see the final segment (prefix == 0).
         val complete = synchronized(this) {
@@ -419,9 +442,13 @@ class NetherNetBedrockTransport : BedrockTransport {
                     AuthType.FULL
                 )
                 clientJwt = connectInfo.mctoken
+            } else if (connectInfo.multiplayerToken != null) {
+                // Modern TokenPayload login (RakNet auth payload).
+                authPayload = TokenPayload(connectInfo.multiplayerToken, AuthType.FULL)
+                clientJwt = connectInfo.multiplayerToken
             } else {
                 // Offline self-signed JWT login.
-                val selfSignedJwt = buildSelfSignedJwt()
+                val selfSignedJwt = BedrockJwtHelpers.buildSelfSignedJwt(keyPair, connectInfo.worldNonce)
                 authPayload = TokenPayload(selfSignedJwt, AuthType.SELF_SIGNED)
                 clientJwt = selfSignedJwt
             }
@@ -434,23 +461,24 @@ class NetherNetBedrockTransport : BedrockTransport {
             throw IllegalStateException("Expected ServerToClientHandshakePacket, got ${handshake.javaClass.name}")
         }
 
-        // 5. Derive encryption key and enable encryption (off main thread).
-        // NetherNet uses the data channel directly; encryption is applied at the signaling/WebRTC layer.
+        // 5. Derive encryption key from the server's ephemeral EC public key (x5u in the JWT
+        // header) and the salt from the JWT payload, then prepare AES/CFB8 ciphers.
         withContext(Dispatchers.IO) {
-            val remotePublicKey = parseRemotePublicKey(handshake.jwt)
-            val secretKey = EncryptionUtils.getSecretKey(
-                keyPair.private,
-                remotePublicKey,
-                handshake.jwt.toByteArray()
-            )
-            // Encryption key derived; applied via WebRTC secure data channels.
+            val remotePublicKey = BedrockJwtHelpers.parseRemotePublicKey(handshake.jwt)
+            val salt = BedrockJwtHelpers.parseSaltFromJwt(handshake.jwt)
+            val secretKey = EncryptionUtils.getSecretKey(keyPair.private, remotePublicKey, salt)
+            outboundCipher = EncryptionUtils.createCipher(false, true, secretKey)   // AES/CFB8 encryption
+            inboundCipher = EncryptionUtils.createCipher(false, false, secretKey)  // AES/CFB8 decryption
         }
 
-        // 6. Send ClientToServerHandshakePacket.
+        // 6. Send ClientToServerHandshakePacket (still unencrypted).
         val clientHandshake = ClientToServerHandshakePacket()
         sendBedrockPacket(clientHandshake)
 
-        // 7. Wait for StartGamePacket and validate.
+        // 7. Enable encryption for all subsequent frames.
+        encryptionEnabled = true
+
+        // 8. Wait for StartGamePacket and validate (now encrypted).
         val startGame = inboundPacketChannel.receive()
         if (startGame !is StartGamePacket) {
             throw IllegalStateException("Expected StartGamePacket, got ${startGame.javaClass.name}")
@@ -459,25 +487,21 @@ class NetherNetBedrockTransport : BedrockTransport {
 
     private suspend fun sendBedrockPacket(packet: org.cloudburstmc.protocol.bedrock.packet.BedrockPacket) {
         val encoded = encodePacket(packet)
-        val frame = frameOutbound(encoded)
+        var frame = frameOutbound(encoded)
+        if (encryptionEnabled) {
+            outboundCipher?.let { cipher ->
+                frame = try {
+                    cipher.doFinal(frame)
+                } catch (e: Exception) {
+                    Log.w("Nexo", "Failed to encrypt outbound frame", e)
+                    frame
+                }
+            }
+        }
         val direct = ByteBuffer.allocateDirect(frame.size)
         direct.put(frame)
         direct.flip()
         reliableChannel?.sendMessage(direct)
-    }
-
-    /** Build a minimal offline self-signed JWT for the login payload. */
-    private fun buildSelfSignedJwt(): String {
-        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".toByteArray(Charsets.UTF_8))
-        val payload = base64Url("{\"sub\":\"${UUID.randomUUID()}\",\"iss\":\"Nexo\"}".toByteArray(Charsets.UTF_8))
-        return "$header.$payload.signature"
-    }
-
-    private fun base64Url(data: ByteArray): String = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(data)
-
-    private fun parseRemotePublicKey(jwt: String): RSAPublicKey {
-        // For offline/self-signed login, fall back to our own public key.
-        return keyPair.public as RSAPublicKey
     }
 
     private fun readVarInt(data: ByteArray, offset: Int): Int? {

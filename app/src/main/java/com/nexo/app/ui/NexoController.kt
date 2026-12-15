@@ -7,11 +7,12 @@ import android.util.Log
 import com.nexo.app.ai.AiBrainConfig
 import com.nexo.app.ai.AiBrainConfigStore
 import com.nexo.app.ai.BotBrainRunner
-import com.nexo.app.ai.LocalWebSocketBridge
 import com.nexo.app.auth.AuthManager
 import com.nexo.app.auth.AuthResult
 import com.nexo.app.auth.TokenStorage
 import com.nexo.app.bot.BotWorldStateStore
+import com.nexo.app.bot.CodecSelfTest
+import com.nexo.app.bot.CodecSelfTest.CodecDiagnosticReport
 import com.nexo.app.model.AppConfig
 import com.nexo.app.model.FriendSession
 import com.nexo.app.model.RealmsWorld
@@ -21,13 +22,13 @@ import com.nexo.app.network.BedrockBotClient
 import com.nexo.app.network.FriendWorldDiscovery
 import com.nexo.app.network.LanDiscovery
 import com.nexo.app.network.MpsdAdapter
+import com.nexo.app.model.MpsdJoinResult
 import com.nexo.app.network.NetherNetSignalingAdapter
 import com.nexo.app.network.OkHttpMpsdAdapter
 import com.nexo.app.network.OkHttpNetherNetSignaling
 import com.nexo.app.runtime.NexoRuntime
+import com.nexo.app.runtime.WsBridgeState
 import com.nexo.app.service.BotForegroundService
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +39,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import java.util.UUID
 
 private val TAG = "Nexo.Controller"
 
@@ -65,17 +68,6 @@ class NexoController(private val context: Context) : CoroutineScope {
     val worldState: BotWorldStateStore by lazy { NexoRuntime.worldState }
     val aiConfigStore = AiBrainConfigStore(context.applicationContext)
     val brainRunner: BotBrainRunner by lazy { NexoRuntime.brainRunner }
-    val wsBridge = LocalWebSocketBridge.create(8765) { command ->
-        launch {
-            val botId = JsonParser.parseString(command)
-                .asJsonObject.get("botId")?.asString.orEmpty()
-            if (botId.isNotEmpty()) {
-                brainRunner.executeExternal(botId, command)
-            } else {
-                Log.w(TAG, "WebSocket command missing botId: $command")
-            }
-        }
-    }
     val okHttpClient = OkHttpClient()
     val lanDiscovery = LanDiscovery(context, config)
     val mpsdAdapter: MpsdAdapter = OkHttpMpsdAdapter(okHttpClient, config)
@@ -92,16 +84,47 @@ class NexoController(private val context: Context) : CoroutineScope {
     val friendSessionsState = MutableStateFlow<List<FriendSession>>(emptyList())
     val realmsWorldsState = MutableStateFlow<List<RealmsWorld>>(emptyList())
     val aiConfigState = MutableStateFlow(AiBrainConfig())
-    val wsBridgeState = MutableStateFlow(WsBridgeState(false, 8765))
+    val wsBridgeState = NexoRuntime.wsBridgeState
     val selectedBotIdState = MutableStateFlow<String?>(null)
+    private val sessionToBotId = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Returns the [botId] associated with a [sessionId], falling back to [sessionId]. */
+    fun botIdForSession(sessionId: String): String = sessionToBotId[sessionId] ?: sessionId
+
+    /** Whether a friend world join is currently in progress (loading indicator). */
+    val isJoiningFriendState = MutableStateFlow(false)
+
+    /** Whether the friends list is currently being loaded (loading indicator). */
+    val isLoadingFriendsState = MutableStateFlow(false)
+
+    /** Last friend join status message (null = none). */
+    val friendJoinStatusState = MutableStateFlow<String?>(null)
+
+    /** Last codec self-test report (null = not yet run). */
+    val codecDiagnosticState = MutableStateFlow<CodecDiagnosticReport?>(null)
+
+    /** Current Xbox login phase (signed_out / signing_in / awaiting_code / signed_in / failed). */
+    val loginPhase: StateFlow<com.nexo.app.model.XboxLoginPhase> = authManager.loginPhase
+
+    /** Last classified login error (safe message only — never tokens). */
+    val loginError: StateFlow<com.nexo.app.model.XboxLoginError?> = authManager.loginError
 
     /** Whether an Xbox Live session is currently authenticated. */
     val isLoggedIn: StateFlow<Boolean> = tokensState
         .map { it != null }
         .stateIn(this, SharingStarted.WhileSubscribed(5000), false)
 
+    /** Current Xbox login phase (signed_out / signing_in / awaiting_code / signed_in / failed). */
+    val loginPhaseState: StateFlow<com.nexo.app.model.XboxLoginPhase> = authManager.loginPhase
+
+    /** Last classified login error (safe message only — never tokens). */
+    val loginErrorState: StateFlow<com.nexo.app.model.XboxLoginError?> = authManager.loginError
+
     init {
         NexoRuntime.init(context.applicationContext)
+        // Wire the auth manager into the brain runner so the gate can derive
+        // authenticated state from real tokens (fail-closed when null).
+        brainRunner.authManager = authManager
         launch {
             authManager.initialize()
             val loaded = tokenStorage.loadTokens()
@@ -174,7 +197,7 @@ class NexoController(private val context: Context) : CoroutineScope {
     /** Load Xbox Live friends via MPSD. */
     fun loadFriends() = launch {
         val tokens = tokensState.value ?: return@launch
-        friendSessionsState.value = friendDiscovery.discoverFriends(tokens.accessToken)
+        friendSessionsState.value = friendDiscovery.discoverFriends(tokens)
     }
 
     /** Load Realms worlds. */
@@ -185,12 +208,108 @@ class NexoController(private val context: Context) : CoroutineScope {
         }
     }
 
+    /** Load joinable friend sessions (MPSD activity handles + route selection). */
+    fun loadJoinableSessions() = launch {
+        isLoadingFriendsState.value = true
+        try {
+            val tokens = tokensState.value ?: return@launch
+            friendSessionsState.value = friendDiscovery.discoverJoinableSessions(tokens)
+        } finally {
+            isLoadingFriendsState.value = false
+        }
+    }
+
+    /** Run the offline codec self-test on Dispatchers.Default and publish the report. */
+    fun runCodecSelfTest() = launch {
+        withContext(Dispatchers.Default) {
+            val report = CodecSelfTest.run()
+            codecDiagnosticState.value = report
+        }
+    }
+
+    /**
+     * Send direct manual input to a running bot's executor.
+     * Delegates to [BotBrainRunner.executorFor] on [Dispatchers.IO].
+     */
+    fun sendManualInput(
+        botId: String,
+        strafe: Float,
+        forward: Float,
+        yawDelta: Float = 0f,
+        pitchDelta: Float = 0f,
+        jump: Boolean = false,
+        sprint: Boolean = false,
+        sneak: Boolean = false,
+    ) = launch {
+        withContext(Dispatchers.IO) {
+            brainRunner.executorFor(botId)?.applyManualInput(
+                strafe = strafe,
+                forward = forward,
+                yawDelta = yawDelta,
+                pitchDelta = pitchDelta,
+                jump = jump,
+                sprint = sprint,
+                sneak = sneak,
+            )
+        }
+    }
+
+    /** Release manual control for a bot, clearing the override so autonomous actions may resume. */
+    fun releaseManualControl(botId: String) = launch {
+        withContext(Dispatchers.IO) {
+            brainRunner.executorFor(botId)?.releaseManualControl()
+        }
+    }
+
+    /**
+     * Join a friend world and, on success, start a NetherNet bot for it.
+     * Runs the MPSD join on [Dispatchers.IO] and publishes status to [friendJoinStatusState].
+     */
+    fun joinAndStartFriendWorld(botId: String, friend: FriendSession) = launch {
+        isJoiningFriendState.value = true
+        friendJoinStatusState.value = null
+        try {
+            val result = withContext(Dispatchers.IO) { joinFriendWorld(friend) }
+            if (result == null) {
+                friendJoinStatusState.value = "No joinable session for ${friend.gamertag}"
+                return@launch
+            }
+            val route = friend.route
+            if (route == null) {
+                friendJoinStatusState.value = "No connection route for ${friend.gamertag}"
+                return@launch
+            }
+            startNetherNetBot(
+                botId = botId,
+                friend = friend.withNonce(result.nonce ?: ""),
+            )
+            friendJoinStatusState.value = "Joined ${friend.gamertag}'s world"
+        } catch (e: Exception) {
+            friendJoinStatusState.value = "Join failed: ${e.message}"
+        } finally {
+            isJoiningFriendState.value = false
+        }
+    }
+
+    /**
+     * Join a friend world: MPSD session PUT + world nonce polling, then return
+     * the join result. The caller can pass the result to [startNetherNetBot].
+     */
+    suspend fun joinFriendWorld(friend: FriendSession): MpsdJoinResult? {
+        val tokens = tokensState.value ?: return null
+        val connectionId = java.lang.Long.toString(System.currentTimeMillis())
+        val subscriptionId = UUID.randomUUID().toString().uppercase()
+        return friendDiscovery.joinFriendWorld(tokens, friend, connectionId, subscriptionId)
+    }
+
     /** Start a RakNet bot session (dedicated server / LAN). */
     fun startRakNetBot(botId: String, host: String, port: Int) = launch {
+        val tokens = tokensState.value
         val sessionId = "bot_${botClient.getSessions().size}"
+        sessionToBotId[sessionId] = botId
         ContextCompat.startForegroundService(
             context,
-            intentForBot(sessionId, botId, "raknet", host = host, port = port)
+            intentForBot(sessionId, botId, "raknet", host = host, port = port, tokens = tokens)
         )
         selectedBotIdState.value = botId
     }
@@ -199,9 +318,20 @@ class NexoController(private val context: Context) : CoroutineScope {
     fun startNetherNetBot(botId: String, friend: FriendSession) = launch {
         val tokens = tokensState.value ?: return@launch
         val sessionId = "bot_${botClient.getSessions().size}"
+        sessionToBotId[sessionId] = botId
+        val route = friend.route
         ContextCompat.startForegroundService(
             context,
-            intentForBot(sessionId, botId, "nethernet", friendXuid = friend.xuid, accessToken = tokens.accessToken)
+            intentForBot(
+                sessionId, botId, "nethernet",
+                friendXuid = friend.xuid,
+                tokens = tokens,
+                networkId = route?.networkId,
+                peerId = route?.peerId,
+                signallingProtocol = route?.signallingProtocol,
+                connectionType = route?.connectionType,
+                worldNonce = friend.worldNonce,
+            )
         )
         selectedBotIdState.value = botId
     }
@@ -210,15 +340,17 @@ class NexoController(private val context: Context) : CoroutineScope {
     fun startRealmsBot(botId: String, world: RealmsWorld) = launch {
         val tokens = tokensState.value ?: return@launch
         val sessionId = "bot_${botClient.getSessions().size}"
+        sessionToBotId[sessionId] = botId
         ContextCompat.startForegroundService(
             context,
-            intentForBot(sessionId, botId, "realms", realmsWorldId = world.worldId.toInt(), accessToken = tokens.accessToken)
+            intentForBot(sessionId, botId, "realms", realmsWorldId = world.worldId, tokens = tokens)
         )
         selectedBotIdState.value = botId
     }
 
     /** Stop a bot session by session id. */
     fun stopBot(sessionId: String) = launch {
+        sessionToBotId.remove(sessionId)
         // Use startService (not startForegroundService) for stop commands — the
         // service should already be running if there is an active session.
         context.startService(
@@ -234,16 +366,14 @@ class NexoController(private val context: Context) : CoroutineScope {
     fun toggleWsBridge(enabled: Boolean) = launch {
         val current = wsBridgeState.value
         if (enabled && !current.enabled) {
-            wsBridge.start()
-            wsBridgeState.value = WsBridgeState(true, current.port)
+            NexoRuntime.startWsBridge(current.port)
         } else if (!enabled && current.enabled) {
-            wsBridge.stop()
-            wsBridgeState.value = WsBridgeState(false, current.port)
+            NexoRuntime.stopWsBridge()
         }
     }
 
     fun setWsPort(port: Int) = launch {
-        wsBridgeState.value = wsBridgeState.value.copy(port = port)
+        NexoRuntime.setWsPort(port)
     }
 
     /** Save AI brain config for the selected bot. */
@@ -259,6 +389,35 @@ class NexoController(private val context: Context) : CoroutineScope {
         aiConfigState.value = aiConfigStore.loadConfig(botId)
     }
 
+    // ------------------------------------------------------------------
+    // Safety / emergency stop (wired to BotBrainRunner)
+    // ------------------------------------------------------------------
+
+    /** Emergency-stop a single bot (fail-closed: all autonomous actions denied). */
+    fun emergencyStop(botId: String) = launch {
+        brainRunner.emergencyStop(botId)
+    }
+
+    /** Emergency-stop every running bot. */
+    fun emergencyStopAll() = launch {
+        brainRunner.emergencyStopAll()
+    }
+
+    /** Clear emergency stop for a single bot, allowing autonomous actions to resume. */
+    fun clearEmergencyStop(botId: String) = launch {
+        brainRunner.clearEmergencyStop(botId)
+    }
+
+    /** Confirm a pending consequential action for a bot. */
+    fun confirmPendingAction(botId: String) = launch {
+        brainRunner.confirmPendingAction(botId)
+    }
+
+    /** Reject a pending consequential action for a bot. */
+    fun rejectPendingAction(botId: String) = launch {
+        brainRunner.rejectPendingAction(botId)
+    }
+
     private fun intentForBot(
         sessionId: String,
         botId: String,
@@ -266,8 +425,13 @@ class NexoController(private val context: Context) : CoroutineScope {
         host: String = "",
         port: Int = 0,
         friendXuid: String? = null,
-        accessToken: String? = null,
-        realmsWorldId: Int = -1,
+        tokens: XboxTokens? = null,
+        realmsWorldId: Long = -1L,
+        networkId: String? = null,
+        peerId: String? = null,
+        signallingProtocol: String? = null,
+        connectionType: Int? = null,
+        worldNonce: String? = null,
     ): Intent = Intent(context, BotForegroundService::class.java).apply {
         action = "com.nexo.app.action.START_BOT"
         putExtra("sessionId", sessionId)
@@ -276,9 +440,20 @@ class NexoController(private val context: Context) : CoroutineScope {
         putExtra("host", host)
         putExtra("port", port)
         putExtra("friendXuid", friendXuid)
-        putExtra("accessToken", accessToken)
-        putExtra("realmsWorldId", realmsWorldId.toLong())
+        putExtra("accessToken", tokens?.accessToken)
+        putExtra("mctoken", tokens?.mctoken)
+        putExtra("multiplayerToken", tokens?.multiplayerToken)
+        putExtra("xboxLiveToken", tokens?.xboxLiveToken)
+        putExtra("userHash", tokens?.userHash)
+        putExtra("xuid", tokens?.xuid)
+        putExtra("gamertag", tokens?.gamertag)
+        putExtra("realmsWorldId", realmsWorldId)
+        putExtra("networkId", networkId)
+        putExtra("peerId", peerId)
+        putExtra("signallingProtocol", signallingProtocol)
+        putExtra("connectionType", connectionType ?: -1)
+        putExtra("worldNonce", worldNonce)
     }
 }
 
-data class WsBridgeState(val enabled: Boolean, val port: Int)
+

@@ -78,7 +78,15 @@ data class BotWorldState(
     val nearbyEntities: Map<Long, EntityInfo> = emptyMap(),
     val chatLog: List<ChatEntry> = emptyList(),
     val decisionLog: List<DecisionEntry> = emptyList(),
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    // ---- Safety / manual-override fields (all defaulted so existing callers/tests compile) ----
+    val worldReady: Boolean = false,
+    val lastPositionAtMs: Long = 0L,
+    val emergencyStopped: Boolean = false,
+    val safetyHold: Boolean = false,
+    val pendingConfirmationAction: String? = null,
+    val manualControlActiveUntilMs: Long = 0L,
+    val safetyBlockers: List<String> = emptyList(),
 )
 
 /**
@@ -168,6 +176,45 @@ class BotWorldStateStore {
         update(botId) { state ->
             state.copy(nearbyEntities = entities.entries.take(BotWorldStateLimits.MAX_NEARBY_ENTITIES).associate { it.key to it.value },
                 updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Safety / manual-override helpers (fail-closed, pure Kotlin)
+    // ------------------------------------------------------------------
+
+    /** Set whether the bot is emergency-stopped. While true, all autonomous actions are denied. */
+    fun setEmergencyStop(botId: String, stopped: Boolean) = withLock {
+        update(botId) { state ->
+            state.copy(emergencyStopped = stopped, updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    /** Set whether a safety hold is active. While true, autonomous actions are blocked. */
+    fun setSafetyHold(botId: String, hold: Boolean) = withLock {
+        update(botId) { state ->
+            state.copy(safetyHold = hold, updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    /** Set manual-override active until [activeUntilMs] (epoch ms). Autonomous actions yield while active. */
+    fun setManualOverride(botId: String, activeUntilMs: Long) = withLock {
+        update(botId) { state ->
+            state.copy(manualControlActiveUntilMs = activeUntilMs, updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    /** Set the pending confirmation action summary (or null to clear). Used for consequential actions. */
+    fun setPendingConfirmation(botId: String, actionSummary: String?) = withLock {
+        update(botId) { state ->
+            state.copy(pendingConfirmationAction = actionSummary, updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    /** Replace the current safety blockers for [botId]. */
+    fun setSafetyBlockers(botId: String, blockers: List<String>) = withLock {
+        update(botId) { state ->
+            state.copy(safetyBlockers = blockers.toList(), updatedAtMs = System.currentTimeMillis())
         }
     }
 
