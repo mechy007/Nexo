@@ -85,6 +85,35 @@
 # SLF4J API used by Netty for logging may not be bundled at runtime on Android.
 -dontwarn org.slf4j.**
 
+# --- R8 "missing class" errors for optional / desktop / fork classes -----------
+# Netty optional codecs / compression / native / protobuf / marshalling /
+# annotations / BlockHound / Jetty ALPN-NPN providers (not bundled on Android):
+-dontwarn com.aayushatharva.brotli4j.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn com.google.protobuf.**
+-dontwarn com.jcraft.jzlib.**
+-dontwarn com.ning.compress.**
+-dontwarn com.oracle.svm.core.annotate.**
+-dontwarn lombok.**
+-dontwarn lzma.sdk.**
+-dontwarn net.jpountz.**
+-dontwarn org.apache.log4j.**
+-dontwarn org.apache.logging.log4j.**
+-dontwarn org.eclipse.jdt.annotation.**
+-dontwarn org.eclipse.jetty.alpn.**
+-dontwarn org.eclipse.jetty.npn.**
+-dontwarn org.jboss.marshalling.**
+-dontwarn org.osgi.annotation.**
+-dontwarn reactor.blockhound.**
+# MinecraftAuth desktop UI / HTTP server classes (device-code flow unused on Android):
+-dontwarn com.sun.net.httpserver.**
+-dontwarn java.awt.**
+-dontwarn javafx.**
+-dontwarn javax.swing.**
+# Cloudburst/Kastle RakNet fork delta classes referenced by BedrockBatchEncoder /
+# BedrockDisconnectReasons:
+-dontwarn org.cloudburstmc.netty.channel.**
+
 # Allow shrinking to remove unused code but keep the above.
 -assumenosideeffects class android.util.Log {
     public static *** d(...);
