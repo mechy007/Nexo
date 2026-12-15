@@ -10,12 +10,21 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        // Cloudburst snapshot Maven repo for bedrock-connection (Beta14-SNAPSHOT).
+        // Cloudburst / NukkitX Maven repos for bedrock-connection and transitive math/natives.
         maven {
             name = "opencollab-snapshots"
             url = uri("https://repo.opencollab.dev/maven-snapshots/")
             content {
-                includeGroup("org.cloudburstmc.protocol")
+                includeGroupByRegex("org\\.cloudburstmc.*")
+                includeGroup("com.nukkitx")
+            }
+        }
+        maven {
+            name = "opencollab-releases"
+            url = uri("https://repo.opencollab.dev/maven-releases/")
+            content {
+                includeGroupByRegex("org\\.cloudburstmc.*")
+                includeGroup("com.nukkitx")
             }
         }
         // dev.kastle.netty transports (raknet / nethernet) are on Maven Central.
