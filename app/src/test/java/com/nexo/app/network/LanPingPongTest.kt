@@ -45,7 +45,8 @@ class LanPingPongTest {
 
     @Test
     fun `returns null for unrecognized payload`() {
-        val info = LanPacketParser.parse("not-a-bedrock-packet".toByteArray(), 22, "1.2.3.4", 19132)
+        val payload = "not-a-bedrock-packet".toByteArray()
+        val info = LanPacketParser.parse(payload, payload.size, "1.2.3.4", 19132)
         assertThat(info).isNull()
     }
 

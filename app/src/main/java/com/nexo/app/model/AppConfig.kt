@@ -56,7 +56,8 @@ data class AppConfig(
         return if (errors.isEmpty()) ConfigValidationResult.Valid else ConfigValidationResult.Invalid(errors)
     }
 
-    fun requiresXboxLogin(): Boolean = xboxClientId.isBlank() || !allowOfflineAccount
+    /** Xbox login is required only when there is no client id and offline accounts are not allowed. */
+    fun requiresXboxLogin(): Boolean = xboxClientId.isBlank() && !allowOfflineAccount
 }
 
 /** Result of validating [AppConfig]. */

@@ -246,7 +246,9 @@ fun parseLlmAction(json: String): LlmAction {
             else -> LlmAction.Idle
         }
     } catch (e: Exception) {
-        Log.w("Nexo.LlmBrain", "Failed to parse action JSON: $json", e)
+        try { Log.w("Nexo.LlmBrain", "Failed to parse action JSON: $json", e) } catch (_: Exception) {
+            // android.util.Log is not mocked on the JVM; diagnostics must never crash parsing.
+        }
         LlmAction.Idle
     }
 }

@@ -16,8 +16,11 @@ object LanPacketParser {
 
     /** Parse a raw UDP datagram payload into a [LanServerInfo], or null if unrecognized. */
     fun parse(payload: ByteArray, length: Int, address: String, port: Int): LanServerInfo? {
-        if (length < 16) return null
-        val body = String(payload, 0, length, charset("UTF-8")).trim()
+        // Guard against callers passing a length larger than the buffer so we never
+        // read out of bounds on malformed/truncated datagrams.
+        val safeLen = length.coerceIn(0, payload.size)
+        if (safeLen < 16) return null
+        val body = String(payload, 0, safeLen, charset("UTF-8")).trim()
 
         return parseJsonLan(body, address, port) ?: parseKvLan(body, address, port)
     }
