@@ -178,10 +178,11 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
         _authManager?.let { BedrockAuthManager.toJson(it) }
     }
 
-    override suspend fun restoreFromJson(json: JsonObject) = withContext(Dispatchers.IO) {
+    override suspend fun restoreFromJson(json: JsonObject): Unit = withContext(Dispatchers.IO) {
         _authManager = BedrockAuthManager.fromJson(httpClient, gameVersion, json)
         // Prime the session token so it is ready to use.
         _authManager!!.minecraftSession.getUpToDate()
+        Unit
     }
 
     private fun requireAuthManager() {

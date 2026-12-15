@@ -106,7 +106,7 @@ object BotWorldStateLimits {
 class BotWorldStateStore {
 
     private val states = mutableMapOf<String, BotWorldState>()
-    private val flows = mutableMapOf<String, StateFlow<BotWorldState>>()
+    private val flows = mutableMapOf<String, MutableStateFlow<BotWorldState>>()
     private val lock = ReentrantLock()
 
     /** Runs [block] while holding the store lock. Reentrant (safe for nested calls). */
@@ -166,7 +166,7 @@ class BotWorldStateStore {
     /** Replaces the nearby-entities map (called by the packet listener on entity updates). */
     fun setNearbyEntities(botId: String, entities: Map<Long, EntityInfo>) = withLock {
         update(botId) { state ->
-            state.copy(nearbyEntities = entities.entries.take(BotWorldStateLimits.MAX_NEARBY_ENTITIES).toMap(),
+            state.copy(nearbyEntities = entities.entries.take(BotWorldStateLimits.MAX_NEARBY_ENTITIES).associate { it.key to it.value },
                 updatedAtMs = System.currentTimeMillis())
         }
     }

@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.toRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 /**
@@ -132,11 +132,10 @@ class LlmBrainClient private constructor(
         for ((name, value) in headers) {
             request.addHeader(name, value)
         }
-        val call = httpClient.newCall(request.build())
-        call.use { c ->
-            val response = c.execute()
-            val responseBody = response.body?.string().orEmpty()
-            response.code to responseBody
+        httpClient.newCall(request.build()).execute().use { response ->
+            val code = response.code
+            val raw = response.body?.string().orEmpty()
+            code to raw
         }
     }
 

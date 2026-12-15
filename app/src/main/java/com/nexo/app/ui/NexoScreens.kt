@@ -48,7 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextOverflow
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -259,7 +259,6 @@ fun DeployScreen(
                                     modifier = Modifier.clickable { if (world.joinEnabled) controller.startRealmsBot(botName, world) },
                                     headlineContent = { Text(world.name) },
                                     supportingContent = { Text("Owner: ${world.owner} · ${world.state}") },
-                                    enabled = world.joinEnabled,
                                 )
                             }
                         }
@@ -434,24 +433,26 @@ fun SettingsScreen(controller: NexoController) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("Microsoft / Xbox Live", style = MaterialTheme.typography.titleMedium)
                 if (!isLoggedIn) {
-                    loginInfo?.let { info ->
+                    if (loginInfo != null) {
+                        val info = loginInfo!!
                         Column {
                             Row(modifier = Modifier.fillMaxWidth()) {
                                 Text("User code: ${info.userCode}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
                                 Spacer(modifier = Modifier.weight(1f))
+                                val clipboard = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val context = LocalContext.current
                                 IconButton(onClick = {
-                                    val clipboard = LocalContext.current.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     clipboard.setPrimaryClip(ClipData.newPlainText("device_code", info.userCode))
                                 }) {
-                                    Icon(Icons.Filled.ContentCopy, null, contentDescription = "Copy code")
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = "Copy code")
                                 }
                                 IconButton(onClick = {
                                     val intent = Intent(Intent.ACTION_VIEW).apply {
                                         data = android.net.Uri.parse(info.verificationUri)
                                     }
-                                    LocalContext.current.startActivity(intent)
+                                    context.startActivity(intent)
                                 }) {
-                                    Icon(Icons.Filled.OpenInBrowser, null, contentDescription = "Open browser")
+                                    Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open browser")
                                 }
                             }
                             Text("Go to: ${info.verificationUri}", style = MaterialTheme.typography.bodySmall)
@@ -487,7 +488,6 @@ fun SettingsScreen(controller: NexoController) {
                         AiBrainProvider.values().forEach { p ->
                             DropdownMenuItem(
                                 text = { Text(p.name) },
-                                selected = provider == p,
                                 onClick = { provider = p },
                             )
                         }
@@ -512,7 +512,7 @@ fun SettingsScreen(controller: NexoController) {
                 }
                 Button(onClick = {
                     val interval = decisionInterval.toIntOrNull() ?: 5000
-                    val config = AiBrainConfig(provider = provider, baseUrl = baseUrl, apiKey = apiKey, model = model, systemPrompt = systemPrompt, decisionIntervalMs = interval, autoReplyChat = autoReply)
+                    val config = AiBrainConfig(provider = provider, baseUrl = baseUrl, apiKey = apiKey, model = model, systemPrompt = systemPrompt, decisionIntervalMs = interval.toLong(), autoReplyChat = autoReply)
                     controller.selectedBotIdState.value?.let { botId ->
                         controller.launch {
                             controller.saveAiConfig(botId, config)

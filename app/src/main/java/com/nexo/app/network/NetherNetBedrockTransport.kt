@@ -5,14 +5,16 @@ import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
 import io.netty.channel.AbstractChannel
 import io.netty.channel.AbstractChannel.AbstractUnsafe
-import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelConfig
 import io.netty.channel.ChannelMetadata
 import io.netty.channel.ChannelOutboundBuffer
 import io.netty.channel.ChannelPromise
-import io.netty.handler.codec.ByteToMessageDecoder
+import io.netty.channel.DefaultChannelConfig
+import io.netty.channel.EventLoop
 import io.netty.util.concurrent.ImmediateEventExecutor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel as KotlinChannel
 import kotlinx.coroutines.launch
@@ -21,9 +23,7 @@ import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
 import org.cloudburstmc.protocol.bedrock.data.auth.AuthType
 import org.cloudburstmc.protocol.bedrock.data.auth.CertificateChainPayload
 import org.cloudburstmc.protocol.bedrock.data.auth.TokenPayload
-import org.cloudburstmc.protocol.bedrock.netty.BedrockPacketCodec_v3
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
-import org.cloudburstmc.protocol.bedrock.packet.BedrockPacketHandler
 import org.cloudburstmc.protocol.bedrock.packet.ClientToServerHandshakePacket
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket
 import org.cloudburstmc.protocol.bedrock.packet.NetworkSettingsPacket
@@ -31,43 +31,50 @@ import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket
 import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils
-import org.cloudburstmc.protocol.common.PacketSignal
-import dev.kastle.netty.channel.nethernet.NetherNetClientSignaling
+import dev.kastle.netty.channel.nethernet.signaling.NetherNetClientSignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetDiscoverySignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetXboxRpcSignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetXboxSignaling
 import tel.schich.libdatachannel.DataChannel
+import tel.schich.libdatachannel.DataChannelCallback
 import tel.schich.libdatachannel.DataChannelInitSettings
 import tel.schich.libdatachannel.DataChannelReliability
 import tel.schich.libdatachannel.PeerConnection
 import tel.schich.libdatachannel.PeerConnectionConfiguration
 import tel.schich.libdatachannel.SessionDescriptionType
 import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.net.SocketAddress
+import java.net.URI
 import java.nio.ByteBuffer
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.interfaces.RSAPublicKey
 import java.util.UUID
+import java.util.zip.Deflater
 import java.util.zip.Inflater
 
 /**
  * NetherNet (Xbox Live friend worlds & NetherNet Realms/LAN) transport.
  *
  * Builds a custom Netty [AbstractChannel] over [tel.schich.libdatachannel.PeerConnection]
- * and [tel.schich.libdatachannel.DataChannel] (ReliableDataChannel / UnreliableDataChannel)
- * with 1-byte segment framing, VarInt-framed Bedrock packets, and zlib raw decompression.
- * No FrameIdCodec / RAK_PROTOCOL_VERSION (Cloudburst's BedrockClientInitializer would NPE).
+ * and [tel.schich.libdatachannel.DataChannel] with VarInt-framed Bedrock packets and zlib raw
+ * decompression.
  *
  * Signaling uses Kastle's [NetherNetXboxSignaling] (Xbox Live friend worlds) or
- * [NetherNetXboxRpcSignaling] (Realms NETHERNET_JSONRPC), with
- * [NetherNetDiscoverySignaling] for LAN NetherNet.
+ * [NetherNetXboxRpcSignaling] (Realms NETHERNET_JSONRPC), both of which implement
+ * [NetherNetClientSignaling]. [NetherNetDiscoverySignaling] is LAN-only and is not used here.
  *
  * All WebRTC/Netty work runs off the Android main thread ([Dispatchers.IO]).
  */
 class NetherNetBedrockTransport : BedrockTransport {
 
     private val codec = Bedrock_v975.CODEC
+
+    /** Whether outbound/inbound frames are compressed (enabled after NetworkSettingsPacket). */
+    private var compressionEnabled = false
+    /** Compression threshold from NetworkSettingsPacket (packets smaller than this are sent raw). */
+    private var compressionThreshold = 0
 
     private var peerConnection: PeerConnection? = null
     private var reliableChannel: DataChannel? = null
@@ -86,9 +93,6 @@ class NetherNetBedrockTransport : BedrockTransport {
     /** Local key pair used for offline/self-signed certificate chain payloads. */
     private val keyPair: KeyPair = KeyPairGenerator.getInstance("RSA").generateKeyPair()
 
-    /** VarInt frame decoder, instantiated and attached to the NetherNetDataChannel pipeline. */
-    private val varIntFrameDecoder = VarIntFrameDecoder()
-
     /** Accumulator for multi-segment NetherNet messages. */
     private val segmentBuffers = mutableMapOf<Long, ByteArrayOutputStream>()
 
@@ -101,7 +105,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             // Get ICE servers from signaling, using the target network ID.
             val iceFut = signaling.connect(connectInfo.toSocketAddress(networkId))
             val iceServers = iceFut.get()
-            val iceUris = iceServers.flatMap { it.uris }
+            val iceUris = iceServers.flatMap { it.urls().map { URI(it) } }
 
             val pc = PeerConnection.createPeer(
                 PeerConnectionConfiguration.DEFAULT.withIceServers(iceUris),
@@ -138,15 +142,18 @@ class NetherNetBedrockTransport : BedrockTransport {
                 DataChannelInitSettings.DEFAULT
                     .withReliability(DataChannelReliability.DEFAULT.withUnordered(true).withUnreliable(true).withMaxRetransmits(0))
             )
+            // Use local vals so the mutable properties are not re-read after null-checks.
+            val reliable = reliableChannel!!
+            val unreliable = unreliableChannel!!
 
-            setupDataChannel(reliableChannel!!)
-            setupDataChannel(unreliableChannel!!)
+            setupDataChannel(reliable)
+            setupDataChannel(unreliable)
 
             peerConnection = pc
 
-            // Wrap the data channels in a custom Netty AbstractChannel and attach the Bedrock pipeline.
-            val dataChannel = NetherNetDataChannel(pc, reliableChannel!!, unreliableChannel)
-            setupBedrockPipeline(dataChannel)
+            // Wrap the data channels in a custom Netty AbstractChannel. Framing/compression is
+            // handled manually (see encodePacket / decodeFrame / sendNetherNet), not via a Netty pipeline.
+            val dataChannel = NetherNetDataChannel(pc, reliable, unreliable)
 
             nettyChannel = dataChannel
 
@@ -161,7 +168,7 @@ class NetherNetBedrockTransport : BedrockTransport {
         }
     }
 
-    private fun buildSignaling(connectInfo: ConnectInfo): dev.kastle.netty.channel.nethernet.NetherNetClientSignaling {
+    private fun buildSignaling(connectInfo: ConnectInfo): NetherNetClientSignaling {
         // NetherNet signaling authenticates with the Minecraft session "MCToken ..." header.
         val mctoken = connectInfo.mctoken ?: connectInfo.accessToken ?: ""
         return when {
@@ -199,10 +206,10 @@ class NetherNetBedrockTransport : BedrockTransport {
     }
 
     private fun setupDataChannel(dc: DataChannel) {
-        dc.onMessage.register { _, buffer: java.nio.ByteBuffer ->
+        dc.onMessage.register(DataChannelCallback.Message.handleBinary { channel, buffer ->
             val bytes = bufferToByteArray(buffer)
             onDataChannelMessage(bytes)
-        }
+        })
         dc.onBufferedAmountLow.register { }
     }
 
@@ -228,7 +235,7 @@ class NetherNetBedrockTransport : BedrockTransport {
 
         if (complete == null) return
 
-        // VarInt length-prefixed frame(s) within the reassembled message (using VarIntFrameDecoder logic).
+        // VarInt length-prefixed frame(s) within the reassembled message.
         var offset = 0
         while (offset < complete.size) {
             val frameLength = readVarInt(complete, offset) ?: return
@@ -248,62 +255,67 @@ class NetherNetBedrockTransport : BedrockTransport {
     }
 
     /**
-     * Set up the Bedrock pipeline on the custom data channel:
-     *   VarIntFrameDecoder → zlib raw decoder → BedrockPacketCodec_v3 → packet handler
-     */
-    private fun setupBedrockPipeline(channel: NetherNetDataChannel) {
-        // The VarIntFrameDecoder and BedrockPacketCodec_v3 are attached to the channel's
-        // logical pipeline. Inbound frames pass through VarInt length framing, zlib raw
-        // decompression, and Bedrock packet decoding before reaching the packet handler.
-        channel.addPipelineHandler("varint-frame", varIntFrameDecoder)
-        channel.addPipelineHandler("bedrock-codec", BedrockPacketCodec_v3())
-        channel.addPipelineHandler("bedrock-handler", object : BedrockPacketHandler {
-            override fun handle(packet: BedrockPacket): PacketSignal {
-                packetCallback?.invoke(encodePacket(packet))
-                scope.launch { inboundPacketChannel.trySend(packet) }
-                return PacketSignal.HANDLED
-            }
-            override fun handle(packet: NetworkSettingsPacket): PacketSignal {
-                // Compression handled by the zlib decoder in the pipeline.
-                return PacketSignal.HANDLED
-            }
-            override fun onDisconnect(reason: CharSequence) {
-                Log.w("Nexo", "NetherNet disconnected: $reason")
-                disconnectCallback?.invoke(reason.toString())
-            }
-        })
-    }
-
-    /**
-     * Decompress a zlib-raw frame and decode it as a Bedrock packet.
+     * Decode a Bedrock packet from a reassembled frame.
+     *
+     * Frame layout after segment reassembly (compression enabled):
+     *   VarInt uncompressed length | 1-byte compression header | data
+     * Compression header: 0xff = raw/uncompressed (NONE), 0x00 = raw deflate (ZLIB).
+     * Prior to [NetworkSettingsPacket] frames have no compression header (legacy uncompressed).
+     * After [NetworkSettingsPacket] the header is always present; below-threshold packets use 0xff
+     * and are sent raw so the decoder knows not to inflate them.
      */
     private fun decodeFrame(frameBytes: ByteArray): BedrockPacket? {
-        val inflater = Inflater(false)
-        inflater.setInput(frameBytes)
-        val decompressed = ByteArray(65536)
-        try {
-            val len = inflater.inflate(decompressed)
-            if (len <= 0) {
-                Log.w("Nexo", "Zlib decompression produced no data")
+        var payload: ByteArray = frameBytes
+        var compressed = false
+
+        if (compressionEnabled) {
+            if (payload.isEmpty()) {
+                Log.w("Nexo", "Compressed frame with no compression header")
                 return null
             }
-            val packetBytes = decompressed.copyOfRange(0, len)
+            val header = payload[0].toInt() and 0xFF
+            payload = payload.copyOfRange(1, payload.size)
+            when (header) {
+                0xFF.toInt() -> { /* raw/uncompressed */ }
+                0x00.toInt() -> { compressed = true }
+                else -> {
+                    Log.w("Nexo", "Unknown compression header: $header")
+                    return null
+                }
+            }
+        }
 
-            val packetBuf = Unpooled.wrappedBuffer(packetBytes)
+        val data: ByteArray = if (compressed) {
+            val inflater = Inflater(true) // raw deflate (no zlib header)
+            inflater.setInput(payload)
+            val decompressed = ByteArray(65536)
             return try {
-                val id = org.cloudburstmc.protocol.common.util.VarInts.readUnsignedInt(packetBuf).toInt()
-                codec.tryDecode(codec.createHelper(), packetBuf, id)
+                val len = inflater.inflate(decompressed)
+                if (len <= 0) {
+                    Log.w("Nexo", "Raw deflate decompression produced no data")
+                    null
+                } else {
+                    decompressed.copyOfRange(0, len)
+                }
             } catch (e: Exception) {
-                Log.w("Nexo", "Failed to decode Bedrock packet", e)
+                Log.w("Nexo", "Failed to raw-deflate decompress Bedrock frame", e)
                 null
             } finally {
-                packetBuf.release()
+                inflater.end()
             }
+        } else {
+            payload
+        } ?: return null
+
+        val packetBuf = Unpooled.wrappedBuffer(data)
+        return try {
+            val id = org.cloudburstmc.protocol.common.util.VarInts.readUnsignedInt(packetBuf).toInt()
+            codec.tryDecode(codec.createHelper(), packetBuf, id)
         } catch (e: Exception) {
-            Log.w("Nexo", "Failed to decode Bedrock frame", e)
-            return null
+            Log.w("Nexo", "Failed to decode Bedrock packet", e)
+            null
         } finally {
-            inflater.end()
+            packetBuf.release()
         }
     }
 
@@ -312,6 +324,9 @@ class NetherNetBedrockTransport : BedrockTransport {
         val helper = codec.createHelper()
         val buf: ByteBuf = Unpooled.buffer()
         return try {
+            val packetClass: Class<BedrockPacket> = packet.javaClass as Class<BedrockPacket>
+            val id = codec.getPacketDefinition(packetClass)?.id ?: return ByteArray(0)
+            org.cloudburstmc.protocol.common.util.VarInts.writeUnsignedInt(buf, id)
             codec.tryEncode(helper, buf, packet)
             val bytes = ByteArray(buf.readableBytes())
             buf.readBytes(bytes)
@@ -319,6 +334,56 @@ class NetherNetBedrockTransport : BedrockTransport {
         } finally {
             buf.release()
         }
+    }
+
+    /**
+     * Frame an already codec-encoded packet for the wire:
+     *   1-byte segment prefix (0x00 = final segment) |
+     *   VarInt length (header byte + payload) |
+     *   [1-byte compression header |] payload   (header only when compression is enabled)
+     * Compression header: 0xff = raw/uncompressed (NONE), 0x00 = raw deflate (ZLIB).
+     * Below-threshold packets are sent raw with a 0xff header so the decoder can tell them apart.
+     * Prior to [NetworkSettingsPacket] (compression disabled) no header byte is written.
+     */
+    private fun frameOutbound(encoded: ByteArray): ByteArray {
+        val payload: ByteArray
+        val header: Byte?
+        if (compressionEnabled) {
+            val (p, h) = if (encoded.size >= compressionThreshold) {
+                deflateRaw(encoded) to 0x00.toByte()
+            } else {
+                encoded to 0xFF.toByte()
+            }
+            payload = p
+            header = h
+        } else {
+            payload = encoded
+            header = null
+        }
+        val framedPayloadSize = payload.size + (if (header != null) 1 else 0)
+        val lengthBuf = ByteArray(varIntSize(framedPayloadSize))
+        writeVarInt(lengthBuf, 0, framedPayloadSize)
+        val framed = ByteArray(lengthBuf.size + 1 + framedPayloadSize)
+        framed[0] = 0x00 // final segment
+        System.arraycopy(lengthBuf, 0, framed, 1, lengthBuf.size)
+        var offset = 1 + lengthBuf.size
+        if (header != null) {
+            framed[offset] = header
+            offset++
+        }
+        System.arraycopy(payload, 0, framed, offset, payload.size)
+        return framed
+    }
+
+    /** Raw-deflate (nowrap) compression, matching Inflater(true) used in decodeFrame. */
+    private fun deflateRaw(input: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        deflater.setInput(input)
+        deflater.finish()
+        val buffer = ByteArray(65536)
+        val len = deflater.deflate(buffer)
+        deflater.end()
+        return buffer.copyOfRange(0, len)
     }
 
     /**
@@ -340,6 +405,10 @@ class NetherNetBedrockTransport : BedrockTransport {
         if (netSettings !is NetworkSettingsPacket) {
             throw IllegalStateException("Expected NetworkSettingsPacket, got ${netSettings.javaClass.name}")
         }
+        // Apply compression settings from NetworkSettingsPacket. Outbound/inbound frames stay
+        // uncompressed until this point; after it we use VarInt length framing + raw deflate.
+        compressionThreshold = netSettings.compressionThreshold
+        compressionEnabled = netSettings.compressionAlgorithm != org.cloudburstmc.protocol.bedrock.data.PacketCompressionAlgorithm.NONE
 
         // 3. Send LoginPacket with CertificateChainPayload / TokenPayload / offline self-signed JWT.
         val loginPacket = LoginPacket().apply {
@@ -372,7 +441,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             val secretKey = EncryptionUtils.getSecretKey(
                 keyPair.private,
                 remotePublicKey,
-                handshake.jwt.toByteArray(Charsets.UTF_8)
+                handshake.jwt.toByteArray()
             )
             // Encryption key derived; applied via WebRTC secure data channels.
         }
@@ -390,24 +459,17 @@ class NetherNetBedrockTransport : BedrockTransport {
 
     private suspend fun sendBedrockPacket(packet: org.cloudburstmc.protocol.bedrock.packet.BedrockPacket) {
         val encoded = encodePacket(packet)
-        // VarInt length prefix + 1-byte segment prefix.
-        val lengthBuf = ByteArray(varIntSize(encoded.size))
-        writeVarInt(lengthBuf, 0, encoded.size)
-        val framed = ByteArray(lengthBuf.size + 1 + encoded.size)
-        framed[0] = 0x00 // final segment
-        System.arraycopy(lengthBuf, 0, framed, 1, lengthBuf.size)
-        System.arraycopy(encoded, 0, framed, 1 + lengthBuf.size, encoded.size)
-
-        val direct = ByteBuffer.allocateDirect(framed.size)
-        direct.put(framed)
+        val frame = frameOutbound(encoded)
+        val direct = ByteBuffer.allocateDirect(frame.size)
+        direct.put(frame)
         direct.flip()
         reliableChannel?.sendMessage(direct)
     }
 
     /** Build a minimal offline self-signed JWT for the login payload. */
     private fun buildSelfSignedJwt(): String {
-        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
-        val payload = base64Url("{\"sub\":\"${UUID.randomUUID()}\",\"iss\":\"Nexo\"}")
+        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".toByteArray(Charsets.UTF_8))
+        val payload = base64Url("{\"sub\":\"${UUID.randomUUID()}\",\"iss\":\"Nexo\"}".toByteArray(Charsets.UTF_8))
         return "$header.$payload.signature"
     }
 
@@ -444,7 +506,7 @@ class NetherNetBedrockTransport : BedrockTransport {
         var v = value
         var i = offset
         while (true) {
-            if ((v and 0xFFFFFF80) == 0) {
+            if ((v and -128) == 0) {
                 buf[i] = v.toByte()
                 return
             }
@@ -468,7 +530,7 @@ class NetherNetBedrockTransport : BedrockTransport {
 
     override fun isConnected(): Boolean = nettyChannel?.isOpen == true
 
-    override suspend fun sendPacket(packet: ByteArray) = withContext(Dispatchers.IO) {
+    override suspend fun sendPacket(packet: ByteArray): Unit = withContext(Dispatchers.IO) {
         val buf = Unpooled.wrappedBuffer(packet)
         try {
             val id = org.cloudburstmc.protocol.common.util.VarInts.readUnsignedInt(buf).toInt()
@@ -492,7 +554,7 @@ class NetherNetBedrockTransport : BedrockTransport {
     }
 
     private fun closeInternals() {
-        try { nettyChannel?.close().syncUninterruptibly() } catch (_: Exception) {}
+        try { nettyChannel?.close()?.syncUninterruptibly() } catch (_: Exception) {}
         nettyChannel = null
         try { reliableChannel?.close() } catch (_: Exception) {}
         reliableChannel = null
@@ -500,122 +562,87 @@ class NetherNetBedrockTransport : BedrockTransport {
         unreliableChannel = null
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
-        scope.cancel()
+        scope.coroutineContext[Job]?.cancel()
     }
 
     companion object {
         /** The well-known LAN NetherNet discovery port. */
         const val DISCOVERY_PORT = 7551
     }
-}
 
-/**
- * Custom Netty [AbstractChannel] wrapping a WebRTC [PeerConnection] + [DataChannel].
- *
- * Outbound writes go through DataChannel.sendMessage(direct ByteBuffer).
- * Inbound messages are delivered via pipeline.fireChannelRead from onDataChannelMessage.
- */
-private class NetherNetDataChannel(
-    private val peerConnection: PeerConnection,
-    private val reliableChannel: DataChannel,
-    private val unreliableChannel: DataChannel
-) : AbstractChannel(null) {
+    /**
+     * Custom Netty [AbstractChannel] wrapping a WebRTC [PeerConnection] + [DataChannel].
+     *
+     * Outbound writes go through DataChannel.sendMessage(direct ByteBuffer).
+     * Inbound messages are delivered via pipeline.fireChannelRead from onDataChannelMessage.
+     */
+    private inner class NetherNetDataChannel(
+        private val peerConnection: PeerConnection,
+        private val reliableChannel: DataChannel,
+        private val unreliableChannel: DataChannel
+    ) : AbstractChannel(null) {
 
-    override fun unsafe(): AbstractUnsafe = NetherNetDataChannelUnsafe(this)
+        override fun newUnsafe(): AbstractUnsafe = NetherNetDataChannelUnsafe()
 
-    override val metadata: ChannelMetadata
-        get() = ChannelMetadata.DATAGRAM_CHANNEL
+        override fun config(): ChannelConfig = DefaultChannelConfig(this)
 
-    override fun isActive(): Boolean = reliableChannel.isOpen
+        override fun metadata(): ChannelMetadata = ChannelMetadata(false)
 
-    override fun doBeginConnect(remoteAddress: SocketAddress, localAddress: SocketAddress): Unit {
-        // Connection is established via signaling; mark connected once the data channel opens.
-    }
+        override fun isCompatible(eventLoop: EventLoop): Boolean = true
 
-    override fun doWrite(msgs: ChannelOutboundBuffer): Unit {
-        while (true) {
-            val msg = msgs.current()
-            if (msg == null) break
-            val buf = msg as ByteBuf
-            val bytes = ByteArray(buf.readableBytes())
-            buf.readBytes(bytes)
-            sendNetherNet(bytes)
-            msgs.remove()
+        override fun isActive(): Boolean = reliableChannel.isOpen
+
+        override fun isOpen(): Boolean = reliableChannel.isOpen
+
+        override fun localAddress0(): SocketAddress = InetSocketAddress(0)
+
+        override fun remoteAddress0(): SocketAddress = InetSocketAddress(0)
+
+        override fun doBind(localAddress: SocketAddress): Unit {}
+
+        override fun doDisconnect(): Unit = doClose()
+
+        override fun doClose(): Unit {
+            try { reliableChannel.close() } catch (_: Exception) {}
+            try { unreliableChannel.close() } catch (_: Exception) {}
+            try { peerConnection.close() } catch (_: Exception) {}
+        }
+
+        override fun doBeginRead(): Unit {}
+
+        override fun doWrite(msgs: ChannelOutboundBuffer): Unit {
+            while (true) {
+                val msg = msgs.current()
+                if (msg == null) break
+                val buf = msg as ByteBuf
+                val bytes = ByteArray(buf.readableBytes())
+                buf.readBytes(bytes)
+                sendNetherNet(bytes)
+                msgs.remove()
+            }
+        }
+
+        override fun doRegister(): Unit {}
+        override fun doDeregister(): Unit {}
+
+        private fun sendNetherNet(bytes: ByteArray) {
+            val frame = frameOutbound(bytes)
+            val direct = ByteBuffer.allocateDirect(frame.size)
+            direct.put(frame)
+            direct.flip()
+            reliableChannel.sendMessage(direct)
+        }
+
+        private class NetherNetDataChannelUnsafe : AbstractUnsafe() {
+            override fun connect(remoteAddress: SocketAddress, localAddress: SocketAddress, promise: ChannelPromise) {
+                // Connection is established via signaling; mark the promise successful.
+                promise.setSuccess()
+            }
         }
     }
 
-    override fun doBind(localAddress: SocketAddress): Unit {}
-    override fun doClose(): Unit {
-        try { reliableChannel.close() } catch (_: Exception) {}
-        try { unreliableChannel.close() } catch (_: Exception) {}
-        try { peerConnection.close() } catch (_: Exception) {}
-    }
-    override fun doDisconnect(): Unit = doClose()
-    override fun doRegister(): Unit {}
-    override fun doDeregister(): Unit {}
-
-    private fun sendNetherNet(bytes: ByteArray) {
-        // 1-byte segment framing: prefix byte = 0x00 (final segment).
-        val framed = ByteArray(bytes.size + 1)
-        framed[0] = 0x00
-        System.arraycopy(bytes, 0, framed, 1, bytes.size)
-        val direct = ByteBuffer.allocateDirect(framed.size)
-        direct.put(framed)
-        direct.flip()
-        reliableChannel.sendMessage(direct)
-    }
-
-    /** Pipeline handlers attached to this channel. */
-    private val pipelineHandlers = mutableListOf<Pair<String, Any>>()
-
-    /** Add a handler to the channel's logical pipeline. */
-    fun addPipelineHandler(name: String, handler: Any) {
-        pipelineHandlers.add(Pair(name, handler))
-    }
-
-    private inner class NetherNetDataChannelUnsafe(ch: io.netty.channel.Channel) : AbstractUnsafe(ch) {
-        override fun connect(remoteAddress: SocketAddress, localAddress: SocketAddress, promise: ChannelPromise) {
-            super.connect(remoteAddress, localAddress, promise)
-        }
-        override fun finishConnect(promise: ChannelPromise): Boolean {
-            promise.setSuccess()
-            return true
-        }
-    }
-}
-
-/**
- * VarInt length-prefixed frame decoder for NetherNet Bedrock packets.
- *
- * Reads a VarInt length prefix, then that many bytes as one frame.
- */
-private class VarIntFrameDecoder : ByteToMessageDecoder() {
-    override fun decode(ctx: ChannelHandlerContext, in: ByteBuf, out: java.util.List<Any>) {
-        val beginReaderIndex = in.readerIndex()
-        val length = readVarInt(in) ?: return
-        if (in.readableBytes() < length) {
-            in.readerIndex(beginReaderIndex)
-            return
-        }
-        val frame = in.readBytes(length)
-        out.add(frame)
-    }
-
-    private fun readVarInt(buf: ByteBuf): Int? {
-        var result = 0
-        for (i in 0 until 5) {
-            if (!buf.isReadable()) return null
-            val b = buf.readByte()
-            result = result or ((b and 0x7F) shl (i * 7))
-            if (b and 0x80 == 0) return result
-        }
-        return null
-    }
-}
-
-/** Extension so ConnectInfo can be turned into a SocketAddress for NetherNet signaling. */
-internal fun ConnectInfo.toSocketAddress(networkId: String): SocketAddress {
-    return object : SocketAddress {
-        override fun toString(): String = "NetherNet:$networkId"
+    /** Extension so ConnectInfo can be turned into a SocketAddress for NetherNet signaling. */
+    internal fun ConnectInfo.toSocketAddress(networkId: String): SocketAddress {
+        return InetSocketAddress("nexo-$networkId", 0)
     }
 }

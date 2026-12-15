@@ -60,7 +60,7 @@ class AiBrainConfigStore(
     private val dataStore: DataStore<Preferences> = context.nexoAiBrainDataStore
 
     private val encryptedPrefs: SharedPreferences? by lazy {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SCHEME)
+        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
         EncryptedSharedPreferences.create(
             "nexo_ai_brain_encrypted",
             masterKeyAlias,
@@ -104,8 +104,9 @@ class AiBrainConfigStore(
         dataStore.data.first().let { prefs ->
             val providerName = prefs[stringPreferencesKey("${key}_provider")] ?: AiBrainProvider.RULE_BASED.name
             val provider = AiBrainProvider.valueOf(providerName)
-            val apiKey = prefs[stringPreferencesKey("${key}_api_key")]
-                ?: encryptedPrefs?.getString("ai_apikey_$botId") ?: ""
+            val storedKey = prefs[stringPreferencesKey("${key}_api_key")]
+            val encryptedKey = encryptedPrefs?.getString("ai_apikey_$botId", "")
+            val apiKey = storedKey ?: encryptedKey ?: ""
             AiBrainConfig(
                 provider = provider,
                 baseUrl = prefs[stringPreferencesKey("${key}_base_url")] ?: configDefaults.baseUrl,

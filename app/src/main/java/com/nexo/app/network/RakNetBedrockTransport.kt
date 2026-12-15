@@ -176,7 +176,7 @@ class RakNetBedrockTransport : BedrockTransport {
             val secretKey = EncryptionUtils.getSecretKey(
                 keyPair.private,
                 remotePublicKey,
-                handshake.jwt.toByteArray()
+                handshake.jwt.toByteArray(Charsets.UTF_8)
             )
             session?.enableEncryption(secretKey)
         }
@@ -194,10 +194,8 @@ class RakNetBedrockTransport : BedrockTransport {
 
     /** Build a minimal offline self-signed JWT for the login payload. */
     private fun buildSelfSignedJwt(): String {
-        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
-        val payload = base64Url("{\"sub\":\"${
-            UUID.randomUUID()
-        }\",\"iss\":\"Nexo\"}")
+        val header = base64Url("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".toByteArray())
+        val payload = base64Url("{\"sub\":\"${UUID.randomUUID()}\",\"iss\":\"Nexo\"}".toByteArray())
         val signingInput = "$header.$payload"
         val signature = sign(rsaSign(signingInput.toByteArray()))
         return "$signingInput.$signature"
@@ -252,8 +250,8 @@ class RakNetBedrockTransport : BedrockTransport {
         val helper = c.createHelper()
         val buf: ByteBuf = Unpooled.buffer()
         return try {
-            val id = c.getPacketDefinition(packet.javaClass as Class<*>)?.id ?: 0
-            VarInts.writeUnsignedInt(buf, id.toLong())
+            val id = c.getPacketDefinition(packet.javaClass as Class<BedrockPacket>)?.id ?: 0
+            VarInts.writeUnsignedInt(buf, id)
             c.tryEncode(helper, buf, packet)
             val bytes = ByteArray(buf.readableBytes())
             buf.readBytes(bytes)
@@ -264,10 +262,10 @@ class RakNetBedrockTransport : BedrockTransport {
     }
 
     private fun closeInternals() {
-        try { channel?.close().syncUninterruptibly() } catch (_: Exception) {}
+        try { channel?.close()?.syncUninterruptibly() } catch (_: Exception) {}
         channel = null
         session = null
-        try { group?.shutdownGracefully().syncUninterruptibly() } catch (_: Exception) {}
+        try { group?.shutdownGracefully()?.syncUninterruptibly() } catch (_: Exception) {}
         group = null
     }
 }

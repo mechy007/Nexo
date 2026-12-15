@@ -14,10 +14,10 @@ object BotMovementMath {
         val dx = to.x - from.x
         val dy = to.y - from.y
         val dz = to.z - from.z
-        val horiz = kotlin.math.sqrt(dx * dx + dz * dz).toFloat()
-        val yaw = (kotlin.math.toDegrees(kotlin.math.atan2(dx.toDouble(), dz.toDouble())).toFloat() - 90f)
+        val horiz = Math.sqrt(dx.toDouble() * dx + dz.toDouble() * dz).toFloat()
+        val yaw = (Math.toDegrees(Math.atan2(dx.toDouble(), dz.toDouble())).toFloat() - 90f)
             .coerceIn(-180f, 180f)
-        val pitch = (-kotlin.math.toDegrees(kotlin.math.atan2(dy.toDouble(), horiz.toDouble())).toFloat())
+        val pitch = (-Math.toDegrees(Math.atan2(dy.toDouble(), horiz.toDouble())).toFloat())
             .coerceIn(-90f, 90f)
         return yaw to pitch
     }
@@ -28,7 +28,7 @@ object BotMovementMath {
     fun directionTo(from: Vec3, to: Vec3): Pair<Float, Float> {
         val dx = to.x - from.x
         val dz = to.z - from.z
-        val len = kotlin.math.sqrt(dx.toDouble() * dx + dz.toDouble() * dz)
+        val len = Math.sqrt(dx.toDouble() * dx + dz.toDouble() * dz)
         return if (len > 0.0001) (dx / len).toFloat() to (dz / len).toFloat() else 0f to 0f
     }
 }

@@ -45,7 +45,7 @@ class TokenStorage(
     private val dataStore: DataStore<Preferences> = context.nexoAuthDataStore
 
     private val encryptedPrefs: SharedPreferences? by lazy {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SCHEME)
+        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
         EncryptedSharedPreferences.create(
             "nexo_tokens_encrypted",
             masterKeyAlias,
@@ -120,11 +120,11 @@ class TokenStorage(
                 accessToken = accessToken,
                 refreshToken = refreshToken,
                 expiresAtMs = prefs[KEY_EXPIRES_AT_MS] ?: 0L,
-                xboxLiveToken = prefs[KEY_XBOX_LIVE_TOKEN].takeIf { it.isNotEmpty() },
+                xboxLiveToken = prefs[KEY_XBOX_LIVE_TOKEN].takeIf { it?.isNotEmpty() == true },
                 xboxLiveExpiresAtMs = prefs[KEY_XBOX_LIVE_EXPIRES_AT_MS] ?: 0L,
-                userHash = prefs[KEY_USER_HASH].takeIf { it.isNotEmpty() },
-                gamertag = prefs[KEY_GAMERTAG].takeIf { it.isNotEmpty() },
-                xuid = prefs[KEY_XUID].takeIf { it.isNotEmpty() },
+                userHash = prefs[KEY_USER_HASH].takeIf { it?.isNotEmpty() == true },
+                gamertag = prefs[KEY_GAMERTAG].takeIf { it?.isNotEmpty() == true },
+                xuid = prefs[KEY_XUID].takeIf { it?.isNotEmpty() == true },
             )
         }
     }

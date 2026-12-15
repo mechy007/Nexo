@@ -9,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.cloudburstmc.protocol.bedrock.data.PlayerAuthInputData
@@ -19,6 +20,7 @@ import org.cloudburstmc.protocol.bedrock.packet.InventoryTransactionPacket
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket.Type
+import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
 import com.nexo.app.network.BedrockBotClient
 
 /**
@@ -68,7 +70,7 @@ class BotActionExecutor private constructor(
         val packet = TextPacket().apply {
             this.type = Type.CHAT
             this.sourceName = "Nexo"
-            this.message = text
+            setMessage(text)
         }
         sendEncoded(packet)
         store.recordDecision(botId, DecisionEntry(source = "action", observation = "say requested", action = "say: $text"))
@@ -82,7 +84,7 @@ class BotActionExecutor private constructor(
         val target = Vec3(x, y, z)
         val state = store.stateFor(botId)
         val rot = BotMovementMath.yawPitchTo(state.position, target)
-        sendInput(rotation = Vector2f.from(rot.first, rot.second), position = state.position, motion = null)
+        sendInput(rotation = Vector3f.from(rot.first, rot.second, 0f), position = Vector3f.from(state.position.x, state.position.y, state.position.z), motion = null)
         store.recordDecision(botId, DecisionEntry(source = "action", observation = "lookAt $x,$y,$z", action = "look_at: yaw=${rot.first}, pitch=${rot.second}"))
         broadcastEvent("""{"type":"action","botId":"$botId","action":"look_at","x":$x,"y":$y,"z":$z}""")
     }
@@ -104,7 +106,7 @@ class BotActionExecutor private constructor(
     suspend fun jump() = withContext(coroutineContext) {
         stopMovement()
         val state = store.stateFor(botId)
-        sendInput(rotation = null, position = state.position,
+        sendInput(rotation = null, position = Vector3f.from(state.position.x, state.position.y, state.position.z),
             motion = Vector2f.from(0f, 0f), jump = true)
         store.recordDecision(botId, DecisionEntry(source = "action", observation = "jump requested", action = "jump"))
         broadcastEvent("""{"type":"action","botId":"$botId","action":"jump"}""")
@@ -114,7 +116,7 @@ class BotActionExecutor private constructor(
     suspend fun sneak(enabled: Boolean) = withContext(coroutineContext) {
         stopMovement()
         val state = store.stateFor(botId)
-        sendInput(rotation = null, position = state.position,
+        sendInput(rotation = null, position = Vector3f.from(state.position.x, state.position.y, state.position.z),
             motion = Vector2f.from(0f, 0f), sneak = enabled)
         store.recordDecision(botId, DecisionEntry(source = "action", observation = "sneak $enabled", action = "sneak"))
         broadcastEvent("""{"type":"action","botId":"$botId","action":"sneak","enabled":$enabled}""")
@@ -186,7 +188,7 @@ class BotActionExecutor private constructor(
                     val rot = BotMovementMath.yawPitchTo(state.position, goal)
                     val dir = BotMovementMath.directionTo(state.position, goal)
                     // 20 Hz input: face the goal and move toward it.
-                    sendInput(rotation = Vector2f.from(rot.first, rot.second), position = state.position,
+                    sendInput(rotation = Vector3f.from(rot.first, rot.second, 0f), position = Vector3f.from(state.position.x, state.position.y, state.position.z),
                         motion = Vector2f.from(dir.first, dir.second), sneak = sneakEnabled)
                     currentTick++
                 }
@@ -213,21 +215,19 @@ class BotActionExecutor private constructor(
     }
 
     private fun sendInput(
-        rotation: Vector2f?,
+        rotation: Vector3f?,
         position: Vector3f,
         motion: Vector2f?,
         jump: Boolean = false,
         sneak: Boolean = false,
     ) {
-        val inputData = mutableSetOf<PlayerAuthInputData>()
-        if (jump) inputData.add(PlayerAuthInputData.JUMPING)
-        if (sneak) inputData.add(PlayerAuthInputData.SNEAKING)
         val packet = PlayerAuthInputPacket().apply {
             this.rotation = rotation
             this.position = position
             this.motion = motion
             this.tick = currentTick
-            this.inputData = inputData
+            if (jump) this.inputData.add(PlayerAuthInputData.JUMPING)
+            if (sneak) this.inputData.add(PlayerAuthInputData.SNEAKING)
         }
         sendEncoded(packet)
     }
@@ -238,16 +238,16 @@ class BotActionExecutor private constructor(
         val helper = codec.createHelper()
         val buf = io.netty.buffer.Unpooled.buffer()
         return try {
-            val packetClass = packet.javaClass as Class<*>
-            val id = codec.getPacketDefinition(packetClass)?.id ?: return emptyByteArray()
-            org.cloudburstmc.protocol.common.util.VarInts.writeUnsignedInt(buf, id.toLong())
+            val packetClass: Class<BedrockPacket> = packet.javaClass as Class<BedrockPacket>
+            val id = codec.getPacketDefinition(packetClass)?.id ?: return ByteArray(0)
+            org.cloudburstmc.protocol.common.util.VarInts.writeUnsignedInt(buf, id)
             codec.tryEncode(helper, buf, packet)
             val bytes = ByteArray(buf.readableBytes())
             buf.readBytes(bytes)
             bytes
         } catch (e: Exception) {
             Log.w("Nexo", "Failed to encode packet for sending", e)
-            emptyByteArray()
+            ByteArray(0)
         } finally {
             buf.release()
         }
