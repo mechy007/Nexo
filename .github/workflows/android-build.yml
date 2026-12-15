@@ -1,0 +1,57 @@
+name: Android Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 35
+          build-tools: 35.0.0
+          # platform android-26 is installed by default with the SDK; targetSdk 35
+          # requires the android-35 platform (requested via build-tools/api-level).
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Configure and compile (debug)
+        run: ./gradlew assembleDebug --no-daemon
+        env:
+          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+        env:
+          GRADLE_USER_HOME: ${{ github.workspace }}/.gradle
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nexo-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload unit test reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nexo-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 30

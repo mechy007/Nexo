@@ -1,0 +1,74 @@
+package com.nexo.app.network
+
+import com.nexo.app.model.LanServerInfo
+import kotlin.math.min
+
+/**
+ * Parses Bedrock LAN server-list ping/pong packets into [LanServerInfo].
+ *
+ * Extracted from [LanDiscovery] so it can be unit-tested without Android APIs.
+ * The exact Bedrock LAN beacon format is service-defined and unverified, so the
+ * parsers below implement the commonly observed RakNet/LAN beacon shapes and
+ * degrade gracefully. Validate against a real Bedrock server (compile-check item
+ * LAN-01).
+ */
+object LanPacketParser {
+
+    /** Parse a raw UDP datagram payload into a [LanServerInfo], or null if unrecognized. */
+    fun parse(payload: ByteArray, length: Int, address: String, port: Int): LanServerInfo? {
+        if (length < 16) return null
+        val body = String(payload, 0, length, charset("UTF-8")).trim()
+
+        return parseJsonLan(body, address, port) ?: parseKvLan(body, address, port)
+    }
+
+    private fun parseJsonLan(body: String, address: String, port: Int): LanServerInfo? {
+        val get = { key: String ->
+            val idx = body.indexOf("\"$key\"", ignoreCase = true)
+            if (idx < 0) null else {
+                val colon = body.indexOf(':', idx)
+                if (colon < 0) null else {
+                    val start = body.indexOf('"', colon + 1)
+                    if (start < 0) null else {
+                        val end = body.indexOf('"', start + 1)
+                        if (end < 0) null else body.substring(start + 1, end)
+                    }
+                }
+            }
+        }
+        val motd = get("motd") ?: return null
+        val version = get("version") ?: "unknown"
+        val protocol = (get("protocol") ?: "-1").toIntOrNull() ?: -1
+        val players = (get("players") ?: "0").toIntOrNull() ?: 0
+        val max = (get("maxPlayers") ?: "0").toIntOrNull() ?: 0
+        return LanServerInfo(
+            address = address,
+            port = port,
+            edition = "Bedrock",
+            protocol = protocol,
+            version = version,
+            motd = motd,
+            playerCount = min(players, max),
+            maxPlayers = max
+        )
+    }
+
+    private fun parseKvLan(body: String, address: String, port: Int): LanServerInfo? {
+        val pairs = mutableMapOf<String, String>()
+        for (pair in body.split(";")) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) pairs[pair.substring(0, eq).trim()] = pair.substring(eq + 1).trim()
+        }
+        val motd = pairs["motd"] ?: return null
+        return LanServerInfo(
+            address = address,
+            port = port,
+            edition = pairs["edition"] ?: "Bedrock",
+            protocol = (pairs["protocol"] ?: "-1").toIntOrNull() ?: -1,
+            version = pairs["version"] ?: "unknown",
+            motd = motd,
+            playerCount = (pairs["players"] ?: "0").toIntOrNull() ?: 0,
+            maxPlayers = (pairs["maxPlayers"] ?: "0").toIntOrNull() ?: 0
+        )
+    }
+}

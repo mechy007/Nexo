@@ -1,0 +1,70 @@
+[versions]
+agp = "8.13.2"
+kotlin = "2.0.21"
+compileSdk = "35"
+minSdk = "26"
+targetSdk = "35"
+bedrock-connection = "3.0.0.Beta14-SNAPSHOT"
+netty-raknet = "1.7.4"
+netty-nethernet = "1.7.4"
+libdatachannel-android = "0.24.1.1"
+minecraft-auth = "5.0.2"
+coroutines = "1.7.3"
+serialization = "1.9.0"
+okhttp = "4.12.0"
+androidx-activity = "1.9.3"
+compose-bom = "2024.10.00"
+material3 = "1.3.1"
+lifecycle = "2.8.7"
+datastore = "1.1.1"
+encryptedsharedpreferences = "1.2.1"
+junit = "4.13.2"
+androidx-test-core = "1.6.1"
+truth = "1.4.0"
+
+[libraries]
+# Gradle plugins (version.ref points at [versions])
+android-gradle-plugin = { group = "com.android.tools.build", name = "gradle", version.ref = "agp" }
+kotlin-gradle-plugin = { group = "org.jetbrains.kotlin", name = "kotlin-gradle-plugin", version.ref = "kotlin" }
+
+# Nexo core networking dependencies (versions verified by Res; see docs/COMPILE_CHECKS.md)
+bedrock-connection = { group = "org.cloudburstmc.protocol", name = "bedrock-connection", version = "3.0.0.Beta14-SNAPSHOT" }
+netty-raknet = { group = "dev.kastle.netty", name = "netty-transport-raknet", version = "1.7.4" }
+netty-nethernet = { group = "dev.kastle.netty", name = "netty-transport-nethernet", version = "1.7.4" }
+libdatachannel-android = { group = "tel.schich", name = "libdatachannel-java-android", version = "0.24.1.1" }
+minecraft-auth = { group = "net.raphimc", name = "MinecraftAuth", version = "5.0.2" }
+
+# Kotlin / coroutines
+kotlin-stdlib = { group = "org.jetbrains.kotlin", name = "kotlin-stdlib", version.ref = "kotlin" }
+kotlin-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version = "1.9.0" }
+kotlin-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version = "1.9.0" }
+
+# HTTP client (Xbox MPSD / WebSocket signaling / LLM HTTP)
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version = "4.12.0" }
+okhttp-logging-interceptor = { group = "com.squareup.okhttp3", name = "logging-interceptor", version = "4.12.0" }
+
+# AndroidX
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version = "1.9.3" }
+appcompat = { group = "androidx.appcompat", name = "appcompat", version = "1.7.0" }
+compose-bom = { group = "androidx.compose", name = "compose-bom", version = "2024.10.00" }
+compose-ui = { group = "androidx.compose.ui", name = "ui" }
+compose-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+compose-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+compose-material = { group = "androidx.compose.material3", name = "material3" }
+material-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended" }
+lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version = "2.8.7" }
+datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version = "1.1.1" }
+encryptedsharedpreferences = { group = "androidx.security", name = "security-crypto", version = "1.2.1" }
+
+# Test
+junit = { group = "junit", name = "junit", version = "4.13.2" }
+androidx-test-core = { group = "androidx.test", name = "core", version = "1.6.1" }
+truth = { group = "com.google.truth", name = "truth", version = "1.4.0" }
+
+[bundles]
+compose-ui = ["compose-ui", "compose-graphics", "compose-tooling-preview", "compose-material"]
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
