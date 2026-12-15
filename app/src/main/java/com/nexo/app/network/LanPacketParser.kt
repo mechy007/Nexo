@@ -28,10 +28,22 @@ object LanPacketParser {
             if (idx < 0) null else {
                 val colon = body.indexOf(':', idx)
                 if (colon < 0) null else {
-                    val start = body.indexOf('"', colon + 1)
-                    if (start < 0) null else {
-                        val end = body.indexOf('"', start + 1)
-                        if (end < 0) null else body.substring(start + 1, end)
+                    // Skip whitespace after the colon.
+                    var pos = colon + 1
+                    while (pos < body.length && body[pos].isWhitespace()) pos++
+                    if (pos >= body.length) null else {
+                        if (body[pos] == '"') {
+                            // Quoted string value.
+                            val start = pos + 1
+                            val end = body.indexOf('"', start)
+                            if (end < 0) null else body.substring(start, end)
+                        } else {
+                            // Unquoted value (number, true, false, null): read to , or }.
+                            val start = pos
+                            var end = start
+                            while (end < body.length && body[end] != ',' && body[end] != '}' && !body[end].isWhitespace()) end++
+                            if (end == start) null else body.substring(start, end)
+                        }
                     }
                 }
             }

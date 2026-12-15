@@ -1,6 +1,6 @@
 package com.nexo.app.config
 
-import com.google.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertThat
 import com.nexo.app.model.AppConfig
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,7 +38,7 @@ class ConfigValidationTest {
         val config = AppConfig(lanDiscoveryPort = 70000)
         val result = config.isValid()
         val invalid = result as com.nexo.app.model.ConfigValidationResult.Invalid
-        assertThat(invalid.errors).containsAnyOf("lanDiscoveryPort must be in 1..65535")
+        assertThat(invalid.errors).contains("lanDiscoveryPort must be in 1..65535")
     }
 
     @Test
@@ -46,7 +46,7 @@ class ConfigValidationTest {
         val config = AppConfig(lanBedrockPort = 19132, lanDiscoveryPort = 19132)
         val result = config.isValid()
         val invalid = result as com.nexo.app.model.ConfigValidationResult.Invalid
-        assertThat(invalid.errors).containsAnyOf("must differ")
+        assertThat(invalid.errors.any { it.contains("must differ") }).isTrue()
     }
 
     @Test
@@ -54,7 +54,7 @@ class ConfigValidationTest {
         val config = AppConfig(xboxClientId = "abc", allowOfflineAccount = false)
         val result = config.isValid()
         val invalid = result as com.nexo.app.model.ConfigValidationResult.Invalid
-        assertThat(invalid.errors).any { it.contains("client ID") }
+        assertThat(invalid.errors.any { it.contains("client ID") }).isTrue()
     }
 
     @Test
@@ -62,7 +62,7 @@ class ConfigValidationTest {
         val config = AppConfig(maxConcurrentBots = 0)
         val result = config.isValid()
         val invalid = result as com.nexo.app.model.ConfigValidationResult.Invalid
-        assertThat(invalid.errors).any { it.contains("maxConcurrentBots") }
+        assertThat(invalid.errors.any { it.contains("maxConcurrentBots") }).isTrue()
     }
 
     @Test

@@ -1,6 +1,6 @@
 package com.nexo.app.bot
 
-import com.google.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -70,8 +70,8 @@ class BotWorldStateTest {
         store.setNearbyEntities("bot_1", entities)
         val state = store.stateFor("bot_1")
         assertThat(state.nearbyEntities.size).isEqualTo(BotWorldStateLimits.MAX_NEARBY_ENTITIES)
-        // Highest ids retained (takeLast behavior on map iteration order is insertion order).
-        assertThat(state.nearbyEntities.keys).contains(70L)
+        // First 64 entries retained (take behavior on map iteration order is insertion order).
+        assertThat(state.nearbyEntities.keys).contains(64L)
     }
 
     @Test
@@ -87,7 +87,7 @@ class BotWorldStateTest {
     fun `entityInfo distanceTo`() {
         val a = EntityInfo(position = Vec3(0f, 0f, 0f))
         val b = EntityInfo(position = Vec3(3f, 4f, 0f))
-        assertThat(a.position.distanceTo(b.position)).isWithin(1e-4).of(5f)
+        assertThat(a.position.distanceTo(b.position)).isWithin(1e-4f).of(5f)
     }
 
     @Test

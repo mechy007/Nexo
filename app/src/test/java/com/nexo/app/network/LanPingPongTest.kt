@@ -1,6 +1,6 @@
 package com.nexo.app.network
 
-import com.google.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertThat
 import com.nexo.app.model.LanServerInfo
 import org.junit.Test
 import org.junit.runner.RunWith
