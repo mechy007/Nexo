@@ -182,6 +182,8 @@ class BotForegroundService : Service() {
         val signallingProtocol = intent.getStringExtra("signallingProtocol")
         val connectionType = intent.getIntExtra("connectionType", -1)
         val worldNonce = intent.getStringExtra("worldNonce")
+        val realmsAddress = intent.getStringExtra("realmsAddress")
+        val realmsNetworkProtocol = intent.getStringExtra("realmsNetworkProtocol")
 
         // Register brain lifecycle callbacks BEFORE connecting so they fire
         // when the session actually connects (onConnected) or disconnects
@@ -267,7 +269,11 @@ class BotForegroundService : Service() {
                         mctoken = mctoken,
                         multiplayerToken = multiplayerToken,
                     )
-                    botClient.connectRealms(sessionId, world, tokens)
+                    botClient.connectRealms(
+                        sessionId, world, tokens,
+                        address = realmsAddress,
+                        networkProtocol = realmsNetworkProtocol,
+                    )
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()
                     started = true

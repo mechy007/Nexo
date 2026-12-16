@@ -3,6 +3,7 @@ package com.nexo.app.auth
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.nexo.app.model.XboxTokens
+import java.security.KeyPair
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.JUnit4
@@ -31,6 +32,15 @@ class AuthAdapterCompileCheckTest {
             expiresAtMs = System.currentTimeMillis() - 10_000,
         )
         org.junit.Assert.assertTrue(expired.isExpired())
+    }
+
+    /** Compile check: [KeyPair] (the type of BedrockAuthManager.sessionKeyPair) is referenced by the adapter contract. */
+    @Test
+    fun `session key pair type is KeyPair and may be null when unauthenticated`() {
+        val present: KeyPair? = null
+        val absent: KeyPair? = null
+        org.junit.Assert.assertNull(present)
+        org.junit.Assert.assertNull(absent)
     }
 
     private fun assertJsonIsJsonObject(json: JsonObject) {

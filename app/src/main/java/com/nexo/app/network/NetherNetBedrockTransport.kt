@@ -19,18 +19,27 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel as KotlinChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
+import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec
 import org.cloudburstmc.protocol.bedrock.data.auth.AuthType
 import org.cloudburstmc.protocol.bedrock.data.auth.CertificateChainPayload
 import org.cloudburstmc.protocol.bedrock.data.auth.TokenPayload
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
+import org.cloudburstmc.protocol.bedrock.packet.ClientCacheStatusPacket
 import org.cloudburstmc.protocol.bedrock.packet.ClientToServerHandshakePacket
+import org.cloudburstmc.protocol.bedrock.packet.DisconnectPacket
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket
 import org.cloudburstmc.protocol.bedrock.packet.NetworkSettingsPacket
+import org.cloudburstmc.protocol.bedrock.packet.PlayStatusPacket
+import org.cloudburstmc.protocol.bedrock.packet.RequestChunkRadiusPacket
 import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket
+import org.cloudburstmc.protocol.bedrock.packet.ResourcePackClientResponsePacket
+import org.cloudburstmc.protocol.bedrock.packet.ResourcePacksInfoPacket
+import org.cloudburstmc.protocol.bedrock.packet.ResourcePackStackPacket
 import org.cloudburstmc.protocol.bedrock.packet.ServerToClientHandshakePacket
+import org.cloudburstmc.protocol.bedrock.packet.SetLocalPlayerAsInitializedPacket
 import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils
+import com.nexo.app.network.BedrockCodecRegistry
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetClientSignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetDiscoverySignaling
 import dev.kastle.netty.channel.nethernet.signaling.NetherNetXboxRpcSignaling
@@ -67,7 +76,8 @@ import java.util.zip.Inflater
  */
 class NetherNetBedrockTransport : BedrockTransport {
 
-    private val codec = Bedrock_v975.CODEC
+    /** Codec resolved for the negotiated protocol version (set during connect). */
+    private lateinit var codec: BedrockCodec
 
     /** Whether outbound/inbound frames are compressed (enabled after NetworkSettingsPacket). */
     private var compressionEnabled = false
@@ -88,9 +98,6 @@ class NetherNetBedrockTransport : BedrockTransport {
     /** Buffered inbound Bedrock packets received from the WebRTC data channel. */
     private val inboundPacketChannel = KotlinChannel<BedrockPacket>(KotlinChannel.UNLIMITED)
 
-    /** Local EC key pair used for offline/self-signed certificate chain payloads and ECDH key agreement. */
-    private val keyPair: KeyPair = EncryptionUtils.createKeyPair()
-
     /** Cipher for encrypting outbound Bedrock frames after the handshake. */
     private var outboundCipher: Cipher? = null
     /** Cipher for decrypting inbound Bedrock frames after the handshake. */
@@ -103,6 +110,12 @@ class NetherNetBedrockTransport : BedrockTransport {
 
     override suspend fun connect(connectInfo: ConnectInfo): BotConnectionResult = withContext(Dispatchers.IO) {
         try {
+            // Resolve the codec for the negotiated protocol version (instead of hardcoding v975).
+            codec = BedrockCodecRegistry.codecFor(connectInfo.protocolVersion)
+            // EC keypair for ECDH: reuse the authenticated sessionKeyPair so the LoginPacket clientJwt
+            // and the derived encryption key are bound to the real Bedrock session.
+            val keyPair = connectInfo.sessionKeyPair ?: EncryptionUtils.createKeyPair()
+
             val signaling = buildSignaling(connectInfo)
             val networkId = connectInfo.networkId ?: connectInfo.friendXuid ?: connectInfo.realmsWorldId?.toString() ?: "nexo"
             val connectionId = System.currentTimeMillis()
@@ -166,7 +179,7 @@ class NetherNetBedrockTransport : BedrockTransport {
             nettyChannel = dataChannel
 
             // Perform the Bedrock handshake over the channel.
-            performBedrockHandshake(connectInfo)
+            performBedrockHandshake(connectInfo, keyPair)
 
             Log.i("Nexo", "NetherNet connected to $networkId")
             BotConnectionResult.Connected(dataChannel.id().toString())
@@ -410,13 +423,16 @@ class NetherNetBedrockTransport : BedrockTransport {
     }
 
     /**
-     * Perform the Bedrock handshake over the channel:
+     * Perform the Bedrock login state machine over the channel:
      *   RequestNetworkSettingsPacket -> NetworkSettingsPacket -> LoginPacket
-     *   (CertificateChainPayload / TokenPayload / offline self-signed JWT) ->
-     *   ServerToClientHandshakePacket/EncryptionUtils -> ClientToServerHandshakePacket ->
-     *   StartGamePacket
+     *   (CertificateChainPayload / TokenPayload / offline SELF_SIGNED JWT signed by sessionKeyPair)
+     *   -> ServerToClientHandshakePacket -> ECDH key derivation -> ClientToServerHandshakePacket
+     *   -> (loop) PlayStatus(LOGIN_SUCCESS) / ResourcePacksInfo -> HAVE_ALL_PACKS /
+     *      ResourcePackStack -> COMPLETED -> StartGamePacket
+     *   -> SetLocalPlayerAsInitializedPacket(runtimeEntityId) + RequestChunkRadiusPacket +
+     *      ClientCacheStatusPacket(false)
      */
-    private suspend fun performBedrockHandshake(connectInfo: ConnectInfo) {
+    private suspend fun performBedrockHandshake(connectInfo: ConnectInfo, keyPair: KeyPair) {
         // 1. Send RequestNetworkSettingsPacket
         val req = RequestNetworkSettingsPacket().apply {
             protocolVersion = codec.protocolVersion
@@ -433,24 +449,19 @@ class NetherNetBedrockTransport : BedrockTransport {
         compressionThreshold = netSettings.compressionThreshold
         compressionEnabled = netSettings.compressionAlgorithm != org.cloudburstmc.protocol.bedrock.data.PacketCompressionAlgorithm.NONE
 
-        // 3. Send LoginPacket with CertificateChainPayload / TokenPayload / offline self-signed JWT.
+        // 3. Send LoginPacket. clientJwt is an ES384 JWT signed by the session key pair
+        //    (x5u header = its public key); valid for all auth payload types.
+        val clientJwt = BedrockJwtHelpers.buildSelfSignedJwt(keyPair, connectInfo.worldNonce)
         val loginPacket = LoginPacket().apply {
             protocolVersion = codec.protocolVersion
-            if (connectInfo.certificateChain != null) {
-                authPayload = CertificateChainPayload(
+            this.clientJwt = clientJwt
+            authPayload = when {
+                connectInfo.certificateChain != null -> CertificateChainPayload(
                     listOf(connectInfo.certificateChain!!),
                     AuthType.FULL
                 )
-                clientJwt = connectInfo.mctoken
-            } else if (connectInfo.multiplayerToken != null) {
-                // Modern TokenPayload login (RakNet auth payload).
-                authPayload = TokenPayload(connectInfo.multiplayerToken, AuthType.FULL)
-                clientJwt = connectInfo.multiplayerToken
-            } else {
-                // Offline self-signed JWT login.
-                val selfSignedJwt = BedrockJwtHelpers.buildSelfSignedJwt(keyPair, connectInfo.worldNonce)
-                authPayload = TokenPayload(selfSignedJwt, AuthType.SELF_SIGNED)
-                clientJwt = selfSignedJwt
+                connectInfo.multiplayerToken != null -> TokenPayload(connectInfo.multiplayerToken, AuthType.FULL)
+                else -> TokenPayload(clientJwt, AuthType.SELF_SIGNED)
             }
         }
         sendBedrockPacket(loginPacket)
@@ -478,10 +489,45 @@ class NetherNetBedrockTransport : BedrockTransport {
         // 7. Enable encryption for all subsequent frames.
         encryptionEnabled = true
 
-        // 8. Wait for StartGamePacket and validate (now encrypted).
-        val startGame = inboundPacketChannel.receive()
-        if (startGame !is StartGamePacket) {
-            throw IllegalStateException("Expected StartGamePacket, got ${startGame.javaClass.name}")
+        // 8. Login state machine: real servers interleave PlayStatus and resource-pack exchanges
+        //    before StartGamePacket arrives; handle them until StartGame.
+        while (true) {
+            val packet = inboundPacketChannel.receive()
+            when (packet) {
+                is PlayStatusPacket -> {
+                    if (packet.status != PlayStatusPacket.Status.LOGIN_SUCCESS) {
+                        throw IllegalStateException("Bedrock login failed: ${packet.status}")
+                    }
+                }
+                is ResourcePacksInfoPacket -> {
+                    // Accept all server resource packs without downloading them.
+                    sendBedrockPacket(ResourcePackClientResponsePacket().apply {
+                        status = ResourcePackClientResponsePacket.Status.HAVE_ALL_PACKS
+                    })
+                }
+                is ResourcePackStackPacket -> {
+                    sendBedrockPacket(ResourcePackClientResponsePacket().apply {
+                        status = ResourcePackClientResponsePacket.Status.COMPLETED
+                    })
+                }
+                is StartGamePacket -> {
+                    // Client initialization after spawn.
+                    sendBedrockPacket(SetLocalPlayerAsInitializedPacket().apply {
+                        runtimeEntityId = packet.runtimeEntityId
+                    })
+                    sendBedrockPacket(RequestChunkRadiusPacket().apply {
+                        radius = 4
+                    })
+                    sendBedrockPacket(ClientCacheStatusPacket().apply {
+                        isSupported = false
+                    })
+                    return
+                }
+                is DisconnectPacket -> {
+                    throw IllegalStateException("Disconnected during Bedrock handshake: ${packet.reason}")
+                }
+                else -> { /* ignore unrelated packets during the login sequence */ }
+            }
         }
     }
 

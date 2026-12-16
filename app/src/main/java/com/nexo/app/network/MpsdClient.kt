@@ -340,11 +340,12 @@ class MpsdClientImpl(private val api: XboxLiveApiClient,
         for (element in supported) {
             entries.add(element.asJsonObject)
         }
-        // Protocol compatibility check: target protocol must be 2225.
+        // Protocol compatibility check: target protocol must be one the codec registry supports
+        // (975, 1001, 2168, 2169, 2193, or 2225) instead of being hardcoded to 2225.
         val targetProtocol = customProperties.get("targetProtocol")?.asInt
             ?: customProperties.get("protocol")?.asInt
-            ?: 2225
-        if (targetProtocol != 2225) {
+            ?: BedrockCodecRegistry.DEFAULT_PROTOCOL_VERSION
+        if (!BedrockCodecRegistry.isSupported(targetProtocol)) {
             return null
         }
         // Type 7: JSON-RPC requires valid PmsgId (UUID) + valid NetherNetId (uint64).

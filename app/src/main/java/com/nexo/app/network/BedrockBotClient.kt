@@ -5,6 +5,8 @@ import com.nexo.app.model.AppConfig
 import com.nexo.app.model.FriendSession
 import com.nexo.app.model.RealmsWorld
 import com.nexo.app.model.XboxTokens
+import net.raphimc.minecraftauth.extra.realms.model.RealmsJoinInformation
+import java.security.KeyPair
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +76,15 @@ data class ConnectInfo(
     val signallingProtocol: String? = null, // "jsonrpc" | "legacy"
     val connectionType: Int? = null,        // 7 = JSON-RPC, 3 = legacy
     val worldNonce: String? = null,         // World join nonce from properties.custom.nonces[xuid]
+    // ---- Bedrock protocol version + authenticated session key pair ----
+    /** Bedrock protocol version (matched to a [BedrockCodecRegistry] codec). Defaults to 975 / 1.26.20. */
+    val protocolVersion: Int = BedrockCodecRegistry.DEFAULT_PROTOCOL_VERSION,
+    /**
+     * [BedrockAuthManager.sessionKeyPair] bound to the authenticated session. Used to sign the
+     * LoginPacket clientJwt (ES384) and to derive the ECDH encryption key. When null, the
+     * transport generates a throwaway keypair (offline / self-signed login only).
+     */
+    val sessionKeyPair: KeyPair? = null,
 )
 
 /**
@@ -142,12 +153,26 @@ class BedrockBotClient(
 
     /**
      * Connect to a RakNet dedicated server (host:port) or a discovered LAN server.
+     *
+     * @param sessionKeyPair the authenticated [BedrockAuthManager.sessionKeyPair] (optional); used
+     *        to sign the LoginPacket clientJwt and derive the ECDH key.
+     * @param protocolVersion the Bedrock protocol version to negotiate (resolved via
+     *        [BedrockCodecRegistry]); defaults to 975 / 1.26.20.
      */
-    fun connectRakNet(sessionId: String, host: String, port: Int) {
+    fun connectRakNet(
+        sessionId: String,
+        host: String,
+        port: Int,
+        sessionKeyPair: KeyPair? = null,
+        protocolVersion: Int = BedrockCodecRegistry.DEFAULT_PROTOCOL_VERSION,
+    ) {
         scope.launch {
             withContext(Dispatchers.IO) {
                 startSession(sessionId, BotType.RakNet, "$host:$port") {
-                    connect(ConnectInfo(BotType.RakNet, host, port))
+                    connect(ConnectInfo(
+                        type = BotType.RakNet, host = host, port = port,
+                        sessionKeyPair = sessionKeyPair, protocolVersion = protocolVersion,
+                    ))
                 }
             }
         }
@@ -158,9 +183,17 @@ class BedrockBotClient(
      *
      * Reads the resolved connection route (networkId, peerId, signallingProtocol,
      * connectionType) and world nonce from [friend.route] when available, falling
-     * back to the friend's own fields.
+     * back to the friend's own fields. The Bedrock protocol version is taken from
+     * [FriendWorldRoute.targetProtocol] (resolved via [BedrockCodecRegistry]).
+     *
+     * @param sessionKeyPair the authenticated [BedrockAuthManager.sessionKeyPair] (optional).
      */
-    fun connectNetherNet(sessionId: String, friend: FriendSession, tokens: XboxTokens) {
+    fun connectNetherNet(
+        sessionId: String,
+        friend: FriendSession,
+        tokens: XboxTokens,
+        sessionKeyPair: KeyPair? = null,
+    ) {
         scope.launch {
             withContext(Dispatchers.IO) {
                 val route = friend.route
@@ -177,6 +210,14 @@ class BedrockBotClient(
                         signallingProtocol = route?.signallingProtocol,
                         connectionType = route?.connectionType,
                         worldNonce = friend.worldNonce,
+                        // Match whatever protocol the friend session advertised; fall back to the
+                        // default codec when the advertised version isn't supported.
+                        protocolVersion = if (route?.targetProtocol != null && BedrockCodecRegistry.isSupported(route.targetProtocol)) {
+                            route.targetProtocol
+                        } else {
+                            BedrockCodecRegistry.DEFAULT_PROTOCOL_VERSION
+                        },
+                        sessionKeyPair = sessionKeyPair,
                     ))
                 }
             }
@@ -185,22 +226,76 @@ class BedrockBotClient(
 
     /**
      * Connect to a Minecraft Realms world.
+     *
+     * Resolves the world's join information (via [AuthManager.joinRealmsWorld] / the caller-supplied
+     * [address] and [networkProtocol]) and dispatches to the correct transport:
+     *   - `DEFAULT` / null -> [address] is parsed as `host:port` and joined via [RakNetBedrockTransport].
+     *   - `NETHERNET` -> joined via [NetherNetBedrockTransport] legacy signaling using [address] as the network ID.
+     *   - `NETHERNET_JSONRPC` -> joined via [NetherNetBedrockTransport] JSON-RPC signaling using [address]
+     *     (the host PmsgId) as the peer player ID.
+     *
+     * @param address the realm's join address (`host:port` for DEFAULT, network ID for NETHERNET,
+     *        or host PmsgId for NETHERNET_JSONRPC).
+     * @param networkProtocol one of [RealmsJoinInformation.PROTOCOL_DEFAULT / _NETHERNET / _NETHERNET_JSONRPC].
+     * @param sessionKeyPair the authenticated [BedrockAuthManager.sessionKeyPair] (optional).
      */
-    fun connectRealms(sessionId: String, world: RealmsWorld, tokens: XboxTokens) {
+    fun connectRealms(
+        sessionId: String,
+        world: RealmsWorld,
+        tokens: XboxTokens,
+        address: String? = null,
+        networkProtocol: String? = null,
+        sessionKeyPair: KeyPair? = null,
+    ) {
         scope.launch {
             withContext(Dispatchers.IO) {
-                startSession(sessionId, BotType.Realms, world.worldId.toString()) {
+                val route = when (networkProtocol) {
+                    null, RealmsJoinInformation.PROTOCOL_DEFAULT -> {
+                        // DEFAULT: Java and Bedrock realms; address is "host:port" for RakNet.
+                        val (host, port) = parseHostPort(address)
+                        RealmsRoute(BotType.RakNet, host, port, null, null, null)
+                    }
+                    RealmsJoinInformation.PROTOCOL_NETHERNET -> {
+                        RealmsRoute(BotType.NetherNet, "", 0, address, null, null)
+                    }
+                    RealmsJoinInformation.PROTOCOL_NETHERNET_JSONRPC -> {
+                        RealmsRoute(BotType.NetherNet, "", 0, null, address, "jsonrpc")
+                    }
+                    else -> throw IllegalArgumentException("Unsupported Realms network protocol: $networkProtocol")
+                }
+                startSession(sessionId, route.type, world.worldId.toString()) {
                     connect(ConnectInfo(
-                        type = BotType.Realms,
-                        host = "", port = 0,
+                        type = route.type,
+                        host = route.host, port = route.port,
                         accessToken = tokens.xboxLiveToken ?: tokens.accessToken,
                         realmsWorldId = world.worldId,
                         mctoken = tokens.mctoken,
                         multiplayerToken = tokens.multiplayerToken,
+                        networkId = route.networkId,
+                        peerId = route.peerId,
+                        signallingProtocol = route.signallingProtocol,
+                        sessionKeyPair = sessionKeyPair,
+                        protocolVersion = BedrockCodecRegistry.DEFAULT_PROTOCOL_VERSION,
                     ))
                 }
             }
         }
+    }
+
+    private data class RealmsRoute(
+        val type: BotType,
+        val host: String,
+        val port: Int,
+        val networkId: String?,
+        val peerId: String?,
+        val signallingProtocol: String?,
+    )
+
+    /** Split "host:port" into (host, port), defaulting the port to 19132 when absent. */
+    private fun parseHostPort(address: String?): Pair<String, Int> {
+        val host = address?.substringBeforeLast(':') ?: address ?: ""
+        val port = address?.substringAfterLast(':')?.toIntOrNull() ?: 19132
+        return host to port
     }
 
     /**

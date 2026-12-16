@@ -7,7 +7,7 @@ import io.netty.util.concurrent.FastThreadLocal
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.CoroutineScope
-import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
+import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec
 import org.cloudburstmc.protocol.bedrock.data.GameType
 import org.cloudburstmc.math.vector.Vector3f
 import org.cloudburstmc.protocol.bedrock.packet.AddPlayerPacket
@@ -18,6 +18,7 @@ import org.cloudburstmc.protocol.bedrock.packet.StartGamePacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket
 import org.cloudburstmc.protocol.common.util.VarInts
 import com.nexo.app.network.BedrockBotClient
+import com.nexo.app.network.BedrockCodecRegistry
 
 private fun Vector3f.toVec3(): Vec3 = Vec3(x, y, z)
 
@@ -39,11 +40,11 @@ class BotPacketListener private constructor(
     private val sessionId: String,
     private val botId: String,
     private val broadcast: ((String) -> Unit)? = null,
+    /** Codec used to decode inbound packets; must match the transport's codec for the session. */
+    private val codec: BedrockCodec = BedrockCodecRegistry.defaultCodec
 ) : CoroutineScope {
 
     override val coroutineContext: CoroutineContext = EmptyCoroutineContext
-
-    private val codec = Bedrock_v975.CODEC
 
     // Reusable decode buffer to avoid allocations on the hot packet path.
     private val bufThreadLocal: FastThreadLocal<ByteBuf> = object : FastThreadLocal<ByteBuf>() {
@@ -228,8 +229,9 @@ class BotPacketListener private constructor(
             sessionId: String,
             botId: String,
             broadcast: ((String) -> Unit)? = null,
+            codec: BedrockCodec = BedrockCodecRegistry.defaultCodec,
         ): BotPacketListener {
-            val listener = BotPacketListener(botClient, store, sessionId, botId, broadcast)
+            val listener = BotPacketListener(botClient, store, sessionId, botId, broadcast, codec)
             listener.attach()
             return listener
         }

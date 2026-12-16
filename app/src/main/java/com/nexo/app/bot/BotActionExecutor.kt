@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec
 import org.cloudburstmc.protocol.bedrock.data.PlayerAuthInputData
 import org.cloudburstmc.math.vector.Vector2f
 import org.cloudburstmc.math.vector.Vector3f
@@ -22,6 +23,7 @@ import org.cloudburstmc.protocol.bedrock.packet.TextPacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket.Type
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket
 import com.nexo.app.network.BedrockBotClient
+import com.nexo.app.network.BedrockCodecRegistry
 
 /**
  * Executes bot actions by sending real Bedrock packets through [BedrockBotClient].
@@ -42,6 +44,8 @@ class BotActionExecutor private constructor(
     private val sessionId: String,
     private val botId: String,
     private val broadcast: ((String) -> Unit)? = null,
+    /** Codec used to encode outbound packets; must match the transport's codec for the session. */
+    private val codec: BedrockCodec = BedrockCodecRegistry.defaultCodec
 ) : CoroutineScope {
 
     override val coroutineContext: CoroutineContext = SupervisorJob() + Dispatchers.IO
@@ -301,7 +305,6 @@ class BotActionExecutor private constructor(
 
     /** Encode a [BedrockPacket] to wire bytes (mirrors BedrockBotClient.sendPacket decode path). */
     private fun encodePacket(packet: org.cloudburstmc.protocol.bedrock.packet.BedrockPacket): ByteArray {
-        val codec = org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975.CODEC
         val helper = codec.createHelper()
         val buf = io.netty.buffer.Unpooled.buffer()
         return try {
@@ -332,8 +335,9 @@ class BotActionExecutor private constructor(
             sessionId: String,
             botId: String,
             broadcast: ((String) -> Unit)? = null,
+            codec: BedrockCodec = BedrockCodecRegistry.defaultCodec,
         ): BotActionExecutor {
-            val exec = BotActionExecutor(botClient, store, sessionId, botId, broadcast)
+            val exec = BotActionExecutor(botClient, store, sessionId, botId, broadcast, codec)
             exec.attach()
             return exec
         }

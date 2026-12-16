@@ -405,14 +405,28 @@ class NexoController(private val context: Context) : CoroutineScope {
         selectedBotIdState.value = botId
     }
 
-    /** Start a Realms bot session. */
+    /** Start a Realms bot session. Resolves the realm's join information (address +
+     *  networkProtocol) so [BotForegroundService] can dispatch to the correct transport. */
     fun startRealmsBot(botId: String, world: RealmsWorld) = launch {
         val tokens = tokensState.value ?: return@launch
         val sessionId = "bot_${botClient.getSessions().size}"
         sessionToBotId[sessionId] = botId
+        // Resolve join info for the selected world (one joinWorld call, not N+1).
+        val joinInfo = withContext(Dispatchers.IO) { authManager.joinRealmsWorld(world.worldId) }
+        if (joinInfo == null) {
+            Log.w(TAG, "Could not resolve Realms join info for world ${world.worldId}; not starting bot")
+            sessionToBotId.remove(sessionId)
+            return@launch
+        }
         ContextCompat.startForegroundService(
             context,
-            intentForBot(sessionId, botId, "realms", realmsWorldId = world.worldId, tokens = tokens)
+            intentForBot(
+                sessionId, botId, "realms",
+                realmsWorldId = world.worldId,
+                realmsAddress = joinInfo.address,
+                realmsNetworkProtocol = joinInfo.networkProtocol,
+                tokens = tokens,
+            )
         )
         selectedBotIdState.value = botId
     }
@@ -510,6 +524,8 @@ class NexoController(private val context: Context) : CoroutineScope {
         friendXuid: String? = null,
         tokens: XboxTokens? = null,
         realmsWorldId: Long = -1L,
+        realmsAddress: String? = null,
+        realmsNetworkProtocol: String? = null,
         networkId: String? = null,
         peerId: String? = null,
         signallingProtocol: String? = null,
@@ -531,6 +547,8 @@ class NexoController(private val context: Context) : CoroutineScope {
         putExtra("xuid", tokens?.xuid)
         putExtra("gamertag", tokens?.gamertag)
         putExtra("realmsWorldId", realmsWorldId)
+        putExtra("realmsAddress", realmsAddress)
+        putExtra("realmsNetworkProtocol", realmsNetworkProtocol)
         putExtra("networkId", networkId)
         putExtra("peerId", peerId)
         putExtra("signallingProtocol", signallingProtocol)

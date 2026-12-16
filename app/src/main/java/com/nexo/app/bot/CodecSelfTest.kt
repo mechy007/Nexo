@@ -2,10 +2,10 @@ package com.nexo.app.bot
 
 import io.netty.buffer.Unpooled
 import org.cloudburstmc.protocol.bedrock.codec.BedrockCodec
-import org.cloudburstmc.protocol.bedrock.codec.v975.Bedrock_v975
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket
 import org.cloudburstmc.protocol.bedrock.packet.TextPacket
 import org.cloudburstmc.protocol.common.util.VarInts
+import com.nexo.app.network.BedrockCodecRegistry
 import com.nexo.app.network.LanPacketParser
 
 /**
@@ -37,7 +37,7 @@ object CodecSelfTest {
 
     /** Run the full offline self-test and return the report. */
     fun runSelfTest(): CodecDiagnosticReport {
-        val codec = Bedrock_v975.CODEC
+        val codec: BedrockCodec = BedrockCodecRegistry.defaultCodec
         val details = mutableListOf<String>()
         val errors = mutableListOf<String>()
 

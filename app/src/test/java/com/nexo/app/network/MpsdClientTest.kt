@@ -195,6 +195,29 @@ class MpsdClientTest {
     }
 
     @Test
+    fun `selectFriendWorldConnection accepts any codec-registry-supported protocol (not just 2225)`() {
+        val v975 = customPropertiesWith(
+            connectionType = 7,
+            pmsgId = "11111111-1111-1111-1111-111111111111",
+            netherNetId = "9876543210",
+            targetProtocol = 975,
+        )
+        val route = mpsd.selectFriendWorldConnection(v975)
+        assertThat(route).isNotNull()
+        assertThat(route!!.targetProtocol).isEqualTo(975)
+
+        val v2225 = customPropertiesWith(
+            connectionType = 7,
+            pmsgId = "22222222-2222-2222-2222-222222222222",
+            netherNetId = "1111111111",
+            targetProtocol = 2225,
+        )
+        val route2225 = mpsd.selectFriendWorldConnection(v2225)
+        assertThat(route2225).isNotNull()
+        assertThat(route2225!!.targetProtocol).isEqualTo(2225)
+    }
+
+    @Test
     fun `selectOwnerSession checks the customProperties ownerId`() {
         val handles = JsonArray()
         val handle = JsonObject()

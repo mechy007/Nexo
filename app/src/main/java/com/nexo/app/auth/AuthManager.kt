@@ -14,6 +14,7 @@ import com.nexo.app.model.XboxTokens
 import net.lenni0451.commons.httpclient.HttpClient
 import net.raphimc.minecraftauth.MinecraftAuth
 import net.raphimc.minecraftauth.bedrock.BedrockAuthManager
+import net.raphimc.minecraftauth.extra.realms.model.RealmsJoinInformation
 import net.raphimc.minecraftauth.extra.realms.model.RealmsServer
 import net.raphimc.minecraftauth.extra.realms.service.impl.BedrockRealmsService
 import net.raphimc.minecraftauth.msa.data.MsaConstants
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import java.security.KeyPair
 import java.util.regex.Pattern
 
 private val XSTS_NO_XBOX_PROFILE = Pattern.compile("2148916233")
@@ -209,6 +211,20 @@ interface MinecraftAuthAdapter {
 
     /** The underlying [BedrockAuthManager], or null if not authenticated. */
     val authManager: BedrockAuthManager?
+
+    /**
+     * The Bedrock session key pair bound to the authenticated session. Used to sign the LoginPacket
+     * clientJwt (ES384) and to derive the ECDH encryption key. Null when not authenticated.
+     * Refreshes automatically whenever the underlying [BedrockAuthManager] is replaced
+     * (re-login / token refresh / restore).
+     */
+    val sessionKeyPair: KeyPair?
+
+    /**
+     * Resolve the [RealmsJoinInformation] (address + networkProtocol) for a single Realms world,
+     * joining only that world (no N+1 join calls across the full list).
+     */
+    suspend fun joinRealmsWorld(worldId: Long): RealmsJoinInformation?
 }
 
 /**
@@ -232,6 +248,20 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
 
     override val authManager: BedrockAuthManager?
         get() = _authManager
+
+    override val sessionKeyPair: KeyPair?
+        get() = _authManager?.sessionKeyPair
+
+    override suspend fun joinRealmsWorld(worldId: Long): RealmsJoinInformation? = withContext(Dispatchers.IO) {
+        requireAuthManager()
+        val mgr = authManager ?: return@withContext null
+        val xstsToken = mgr.realmsXstsToken
+        val realmsService = BedrockRealmsService(httpClient, gameVersion, xstsToken)
+        // Join only the selected world (one joinWorld call), then return its address + networkProtocol.
+        val server = realmsService.getWorlds().firstOrNull { it.id == worldId }
+            ?: return@withContext null
+        realmsService.joinWorld(server)
+    }
 
     override suspend fun startDeviceCodeLogin(clientId: String): XboxLoginInfo = withContext(Dispatchers.IO) {
         val config = if (clientId.isNotBlank()) {
@@ -295,8 +325,9 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
         val xstsToken = mgr.realmsXstsToken
         val realmsService = BedrockRealmsService(httpClient, gameVersion, xstsToken)
         val servers = realmsService.getWorlds()
+        // NOTE: only call joinWorld() for the world the user actually joins (see joinRealmsWorld);
+        // listing must not trigger a join request for every world (that was an N+1).
         servers.map { server: RealmsServer ->
-            realmsService.joinWorld(server) // ensure join info is resolved
             RealmsWorld(
                 worldId = server.id,
                 name = server.name ?: "Realm",
@@ -405,6 +436,10 @@ class AuthManager(
 
     val getCurrentTokens: XboxTokens?
         get() = currentTokens
+
+    /** The Bedrock session key pair bound to the current authenticated session (refreshes on re-login/refresh). */
+    val sessionKeyPair: KeyPair?
+        get() = adapter.sessionKeyPair
 
     /**
      * Load any stored auth state on startup. If a persisted [BedrockAuthManager]
@@ -519,6 +554,15 @@ class AuthManager(
         } catch (e: Exception) {
             AuthResult.Failure(e)
         }
+    }
+
+    /**
+     * Resolve the [RealmsJoinInformation] (address + networkProtocol) for a single Realms world,
+     * joining only that world. Used by [connectRealms][com.nexo.app.network.BedrockBotClient.connectRealms]
+     * to dispatch to the correct transport.
+     */
+    suspend fun joinRealmsWorld(worldId: Long): RealmsJoinInformation? = withContext(dispatcher) {
+        adapter.joinRealmsWorld(worldId)
     }
 
     /**
