@@ -1,10 +1,8 @@
 package com.nexo.app.ui
 
 import android.Manifest.permission
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,23 +38,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import com.nexo.app.network.BotState
+import com.nexo.app.runtime.NexoApplication
 
 class NexoActivity : ComponentActivity() {
 
+    /** Retained across configuration changes: one NexoController (and its
+     *  coroutines/UI state) for the lifetime of the process, so rotation does
+     *  not recreate it or leak SupervisorJob coroutines. Uses applicationContext
+     *  so the Activity context is never leaked. */
+    private val controller: NexoController by lazy {
+        (applicationContext as NexoApplication).controller
+    }
+
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (!granted) {
-                startActivity(
-                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                        putExtra("android.provider.extra.APP_PACKAGE", packageName)
-                    }
-                )
-            }
+            // Denial is respected: never auto-open Settings. The UI offers a
+            // "Request notification permission" button the user can tap later.
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val controller = NexoController(applicationContext)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             if (!ContextCompatCheck.selfPermissionGranted(this)) {
                 notificationPermissionLauncher.launch(permission.POST_NOTIFICATIONS)
@@ -65,7 +66,9 @@ class NexoActivity : ComponentActivity() {
         setContent {
             NexoTheme {
                 NexoApp(controller, onRequestNotifications = {
-                    notificationPermissionLauncher.launch(permission.POST_NOTIFICATIONS)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        notificationPermissionLauncher.launch(permission.POST_NOTIFICATIONS)
+                    }
                 })
             }
         }

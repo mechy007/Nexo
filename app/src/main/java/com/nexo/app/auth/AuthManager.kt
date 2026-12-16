@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import java.util.regex.Pattern
 
 private val XSTS_NO_XBOX_PROFILE = Pattern.compile("2148916233")
+private val TAG = "Nexo.AuthManager"
 private val XSTS_REGION_BLOCKED = Pattern.compile("2148916235")
 private val XSTS_ADULT_VERIFICATION = Pattern.compile("214891623[67]")
 private val XSTS_CHILD_ACCOUNT = Pattern.compile("2148916238")
@@ -79,8 +80,7 @@ private fun XboxLoginErrorKind.friendlyMessage(): String = when (this) {
 /** Extract a safe description of a throwable without logging its raw body. */
 private fun describe(cause: Throwable?): String {
     if (cause == null) return "unknown error"
-    if (cause.message != null) return cause.message!!
-    return cause::class.simpleName ?: "unknown error"
+    return cause.message ?: cause::class.simpleName ?: "unknown error"
 }
 
 /** Extract a numeric Xbox XErr code from an error, if present. */
@@ -118,11 +118,12 @@ fun validateDeviceCodeUri(verificationUri: String, userCode: String?): DeviceCod
     } catch (e: Exception) {
         throw IllegalArgumentException("Malformed verification URI: $verificationUri")
     }
-    if (userCode.isNullOrBlank() || !Pattern.compile("^[A-Z0-9-]{4,16}$", Pattern.CASE_INSENSITIVE).matcher(userCode!!).matches()) {
+    if (userCode.isNullOrBlank() || !Pattern.compile("^[A-Z0-9-]{4,16}$", Pattern.CASE_INSENSITIVE).matcher(userCode).matches()) {
         throw IllegalArgumentException("Unexpected user code")
     }
+    val safeUserCode = userCode
     return DeviceCodeInfo(
-        userCode = userCode!!,
+        userCode = safeUserCode,
         verificationUri = verificationUri,
         message = null,
     )
@@ -270,7 +271,8 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
             throw IllegalStateException("Device code does not match the pending sign-in flow.")
         }
 
-        val msaToken = deviceCodeService!!.getToken(dc)
+        val msaToken = deviceCodeService?.getToken(dc)
+            ?: throw IllegalStateException("No device-code service. Call startDeviceCodeLogin first.")
         val mgr = BedrockAuthManager.create(httpClient, gameVersion).login(msaToken)
         _authManager = mgr
         deviceCodeService = null
@@ -289,7 +291,8 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
 
     override suspend fun listRealmsWorlds(accessToken: String): List<RealmsWorld> = withContext(Dispatchers.IO) {
         requireAuthManager()
-        val xstsToken = _authManager!!.realmsXstsToken
+        val mgr = authManager ?: throw IllegalStateException("No authenticated session.")
+        val xstsToken = mgr.realmsXstsToken
         val realmsService = BedrockRealmsService(httpClient, gameVersion, xstsToken)
         val servers = realmsService.getWorlds()
         servers.map { server: RealmsServer ->
@@ -317,8 +320,9 @@ class MinecraftAuthAdapterImpl : MinecraftAuthAdapter {
 
     override suspend fun restoreFromJson(json: JsonObject): Unit = withContext(Dispatchers.IO) {
         _authManager = BedrockAuthManager.fromJson(httpClient, gameVersion, json)
-        // Prime the session token so it is ready to use.
-        _authManager!!.minecraftSession.getUpToDate()
+        // Prime the session token so it is ready to use. Guard against a
+        // restored payload that lacks a session so startup does not crash.
+        _authManager?.minecraftSession?.getUpToDate()
         Unit
     }
 
@@ -408,21 +412,30 @@ class AuthManager(
      * Otherwise falls back to stored [XboxTokens].
      */
     suspend fun initialize() = withContext(dispatcher) {
-        val restoredJson = tokenStorage.loadAuthJson()
-        if (restoredJson != null) {
-            adapter.restoreFromJson(com.google.gson.JsonParser.parseString(restoredJson).asJsonObject)
-            currentTokens = extractTokens()
-            if (currentTokens != null) {
-                notifyAuthenticated(currentTokens!!)
+        try {
+            val restoredJson = tokenStorage.loadAuthJson()
+            if (restoredJson != null) {
+                adapter.restoreFromJson(com.google.gson.JsonParser.parseString(restoredJson).asJsonObject)
+                currentTokens = extractTokens()
+                val tokens = currentTokens
+                if (tokens != null) {
+                    notifyAuthenticated(tokens)
+                    _loginPhase.value = XboxLoginPhase.SignedIn
+                }
+                return@withContext
+            }
+            // Fall back to legacy XboxTokens storage.
+            currentTokens = tokenStorage.loadTokens()
+            val tokens = currentTokens
+            if (tokens != null) {
+                notifyAuthenticated(tokens)
                 _loginPhase.value = XboxLoginPhase.SignedIn
             }
-            return@withContext
-        }
-        // Fall back to legacy XboxTokens storage.
-        currentTokens = tokenStorage.loadTokens()
-        if (currentTokens != null) {
-            notifyAuthenticated(currentTokens!!)
-            _loginPhase.value = XboxLoginPhase.SignedIn
+        } catch (e: Exception) {
+            // Corrupted prefs / keystore failure must not crash startup.
+            Log.w(TAG, "Failed to restore auth state on startup; starting signed out", e)
+            currentTokens = null
+            _loginPhase.value = XboxLoginPhase.SignedOut
         }
     }
 

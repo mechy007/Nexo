@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.util.Log
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +78,16 @@ import com.nexo.app.ui.NexoColors.TextPrimary
 import com.nexo.app.ui.NexoColors.TextSecondary
 import com.nexo.app.ui.NexoColors.Warning
 import kotlinx.coroutines.launch
+
+/** Start [intent] safely, logging and swallowing ActivityNotFoundException so a
+ *  missing browser/settings activity never crashes the UI. */
+private fun safeStartActivity(context: Context, intent: Intent) {
+    try {
+        context.startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+        Log.w("Nexo.Screens", "No activity to handle intent: $intent", e)
+    }
+}
 
 @Composable
 fun BotsScreen(controller: NexoController) {
@@ -280,8 +292,7 @@ fun FriendsAndDeployScreen(
 
                 when (loginPhase) {
                     XboxLoginPhase.SignedOut, XboxLoginPhase.Failed -> {
-                        if (loginError != null) {
-                            val error = loginError!!
+                        loginError?.let { error ->
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -321,8 +332,10 @@ fun FriendsAndDeployScreen(
                                         Icon(Icons.Filled.ContentCopy, contentDescription = "Copy code", tint = TextPrimary)
                                     }
                                     IconButton(onClick = {
-                                        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(info.verificationUri))
-                                        context.startActivity(intent)
+                                        safeStartActivity(
+                                            context,
+                                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(info.verificationUri)),
+                                        )
                                     }) {
                                         Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open browser", tint = Accent)
                                     }
@@ -919,38 +932,41 @@ fun SettingsScreen(controller: NexoController) {
                 Text("Microsoft / Xbox Live", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                 Spacer(modifier = Modifier.height(6.dp))
                 if (!isLoggedIn) {
-                    if (loginInfo != null) {
-                        val info = loginInfo!!
-                        Column {
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("User code: ${info.userCode}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = Accent)
-                                Spacer(modifier = Modifier.weight(1f))
-                                IconButton(onClick = {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("device_code", info.userCode))
-                                }) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = "Copy code")
-                                }
-                                IconButton(onClick = {
-                                    val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(info.verificationUri))
-                                    context.startActivity(intent)
-                                }) {
-                                    Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open browser")
-                                }
-                            }
-                            Text("Go to: ${info.verificationUri}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Button(
-                                onClick = { controller.completeLogin(info.deviceCode) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Background),
-                            ) { Text("I approved the code") }
-                        }
-                    } else {
+                    if (loginInfo == null) {
                         Button(
                             onClick = { controller.beginLogin() },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Background),
                         ) { Text("Sign in (device code)") }
+                    } else {
+                        loginInfo?.let { info ->
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("User code: ${info.userCode}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = Accent)
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    IconButton(onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("device_code", info.userCode))
+                                    }) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = "Copy code")
+                                    }
+                                    IconButton(onClick = {
+                                        safeStartActivity(
+                                            context,
+                                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(info.verificationUri)),
+                                        )
+                                    }) {
+                                        Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open browser")
+                                    }
+                                }
+                                Text("Go to: ${info.verificationUri}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Button(
+                                    onClick = { controller.completeLogin(info.deviceCode) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Background),
+                                ) { Text("I approved the code") }
+                            }
+                        }
                     }
                 } else {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1013,10 +1029,12 @@ fun SettingsScreen(controller: NexoController) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Button(
                     onClick = {
-                        val intent = Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                            putExtra("android.provider.extra.APP_PACKAGE", context.packageName)
-                        }
-                        context.startActivity(intent)
+                        safeStartActivity(
+                            context,
+                            Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                putExtra("android.provider.extra.APP_PACKAGE", context.packageName)
+                            },
+                        )
                     },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = SurfaceVariant, contentColor = TextPrimary),

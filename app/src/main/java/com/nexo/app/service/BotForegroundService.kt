@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 import androidx.core.app.NotificationCompat
 import com.nexo.app.ai.BotBrainRunner
 import com.nexo.app.bot.BotWorldStateStore
@@ -20,10 +21,10 @@ import com.nexo.app.model.XboxTokens
 import com.nexo.app.network.BedrockBotClient
 import com.nexo.app.runtime.NexoRuntime
 import com.nexo.app.ui.NexoActivity
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.withContext
 
@@ -62,11 +63,15 @@ class BotForegroundService : Service() {
     private val worldState: BotWorldStateStore by lazy { NexoRuntime.worldState }
     private val brainRunner: BotBrainRunner by lazy { NexoRuntime.brainRunner }
 
+    // Logs async service failures instead of crashing the process.
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, exception ->
+        Log.e("Nexo", "BotForegroundService coroutine failure", exception)
+    }
     private val serviceScopeJob = SupervisorJob()
-    private val serviceScope = CoroutineScope(serviceScopeJob + Dispatchers.IO)
+    private val serviceScope = CoroutineScope(serviceScopeJob + Dispatchers.IO + serviceExceptionHandler)
 
-    // sessionId -> botId for brain lifecycle tracking
-    private val sessionToBotId = mutableMapOf<String, String>()
+    // sessionId -> botId for brain lifecycle tracking (concurrent-safe).
+    private val sessionToBotId = ConcurrentHashMap<String, String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -80,7 +85,10 @@ class BotForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
+        // A null intent is not a valid start command; ignore it safely rather
+        // than passing a null intent into startBotLocked.
+        val intent = intent ?: return START_NOT_STICKY
+        val action = intent.action
         when (action) {
             "com.nexo.app.action.START_BOT" -> {
                 // Android O+: call startForeground synchronously within 5s of startForegroundService.
@@ -88,20 +96,30 @@ class BotForegroundService : Service() {
                 val botId = intent.getStringExtra("botId") ?: sessionId
                 startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                 serviceScope.launch {
-                    startBotLocked(sessionId, botId, intent)
+                    // If validation fails or maxConcurrentBots refuses the bot, stop
+                    // the foreground service so it does not linger or hit a foreground timeout.
+                    if (!startBotLocked(sessionId, botId, intent)) {
+                        stopSelfIfIdle()
+                    }
                 }
             }
             "com.nexo.app.action.STOP_BOT" -> {
                 val sessionId = intent.getStringExtra("sessionId")
                 sessionId?.let {
-                    serviceScope.launch { stopBotLocked(it) }
-                }
-                if (botClient.getSessions().isEmpty()) {
-                    serviceScope.launch { stopSelfIfIdle() }
+                    serviceScope.launch {
+                        stopBotLocked(it)
+                        // stopSelfIfIdle runs AFTER stopBotLocked completes so the
+                        // service only stops once this bot is fully torn down.
+                        stopSelfIfIdle()
+                    }
                 }
             }
             "com.nexo.app.action.STOP_ALL" -> {
                 serviceScope.launch { stopAllBots() }
+            }
+            else -> {
+                // Null or unknown intent/action: ignore safely, do not linger.
+                Log.w("Nexo", "BotForegroundService received null/unknown intent action: $action")
             }
         }
         return START_NOT_STICKY
@@ -110,16 +128,25 @@ class BotForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        // Stop all bots (disconnects transports, stops brain runners) before
-        // cancelling the service scope, so no shared runtime work survives.
-        runBlocking {
-            stopAllBots()
-            NexoRuntime.stopWsBridge()
+        // Teardown on a dedicated short-lived scope so the destroyed service is
+        // not held by the long-lived serviceScope coroutines. try/finally
+        // guarantees serviceScopeJob.cancel() runs even if stopAllBots() or
+        // stopWsBridge() throws, so no service-scope coroutines outlive the
+        // destroyed service (never runBlocking on the main thread).
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            try {
+                stopAllBots()
+                NexoRuntime.stopWsBridge()
+            } catch (e: Exception) {
+                Log.e("Nexo", "Service teardown threw during onDestroy", e)
+            } finally {
+                serviceScopeJob.cancel()
+            }
         }
-        serviceScopeJob.cancel()
-        if (wakeLock.isHeld) {
-            wakeLock.release()
-        }
+        // Release the wake lock safely without throwing if already released.
+        try {
+            if (wakeLock.isHeld) wakeLock.release()
+        } catch (_: Exception) {}
         stopForeground(Service.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -132,11 +159,11 @@ class BotForegroundService : Service() {
         sessionId: String,
         botId: String,
         intent: Intent,
-    ) {
+    ): Boolean {
         // Enforce concurrent-bot limit from config.
         if (botClient.getSessions().size >= AppConfig().maxConcurrentBots) {
             Log.w("Nexo", "Max concurrent bots reached; refusing $sessionId")
-            return
+            return false
         }
         val botType = intent.getStringExtra("botType") ?: "raknet"
         val host = intent.getStringExtra("host") ?: ""
@@ -171,12 +198,14 @@ class BotForegroundService : Service() {
         }
         sessionToBotId[sessionId] = botId
 
+        var started = false
         when (botType) {
             "raknet" -> {
                 if (host.isNotEmpty() && port > 0) {
                     botClient.connectRakNet(sessionId, host, port)
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()
+                    started = true
                 }
             }
             "nethernet" -> {
@@ -213,6 +242,7 @@ class BotForegroundService : Service() {
                     botClient.connectNetherNet(sessionId, friend, tokens)
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()
+                    started = true
                 }
             }
             "realms" -> {
@@ -240,9 +270,11 @@ class BotForegroundService : Service() {
                     botClient.connectRealms(sessionId, world, tokens)
                     startForeground(notificationId, buildNotification("Nexo bot starting ($sessionId)"))
                     if (!wakeLock.isHeld) wakeLock.acquire()
+                    started = true
                 }
             }
         }
+        return started
     }
 
     private suspend fun stopBotLocked(sessionId: String) {

@@ -29,11 +29,17 @@ import com.nexo.app.network.OkHttpNetherNetSignaling
 import com.nexo.app.runtime.NexoRuntime
 import com.nexo.app.runtime.WsBridgeState
 import com.nexo.app.service.BotForegroundService
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -45,20 +51,22 @@ import java.util.UUID
 
 private val TAG = "Nexo.Controller"
 
+/** Top-level exception handler so async failures in controller-launched coroutines
+ *  are logged instead of crashing the process. */
+private val controllerExceptionHandler = CoroutineExceptionHandler { _, exception ->
+    Log.e(TAG, "NexoController coroutine failure", exception)
+}
+
 /**
  * Holds the app's managers and exposes UI-friendly StateFlows.
  *
- * The Activity owns a single [NexoController] for the lifetime of the process.
- * Starting/stopping bots goes through [BotForegroundService] (foreground service)
- * so bots survive the UI going to the background; the controller mirrors the
- * resulting sessions into [sessions] for the UI.
- *
- * Shares ONE BedrockBotClient.Instance, ONE BotWorldStateStore, and ONE
- * BotBrainRunner with BotForegroundService via [NexoRuntime] — no split-brain.
+ * The Activity owns a single [NexoController] for the lifetime of the process
+ * (retained via NexoApplication across configuration changes).
+ * ...
  */
 class NexoController(private val context: Context) : CoroutineScope {
 
-    override val coroutineContext = Dispatchers.IO + SupervisorJob()
+    override val coroutineContext = Dispatchers.IO + SupervisorJob() + controllerExceptionHandler
 
     // ---- Managers (shared via NexoRuntime) ----
     val config = AppConfig()
@@ -81,6 +89,10 @@ class NexoController(private val context: Context) : CoroutineScope {
     val sessionsState: StateFlow<List<com.nexo.app.network.BotSession>> = _sessionsState
     val lanServersState = MutableStateFlow<List<com.nexo.app.model.LanServerInfo>>(emptyList())
     val isLanScanningState = MutableStateFlow(false)
+    /** Active LAN scan job, so a new scan can cancel the previous one. */
+    private var lanScanJob: Job? = null
+    /** Serializes start/stop so concurrent scans cannot overwrite each other's job or socket. */
+    private val lanScanMutex = Mutex()
     val friendSessionsState = MutableStateFlow<List<FriendSession>>(emptyList())
     val realmsWorldsState = MutableStateFlow<List<RealmsWorld>>(emptyList())
     val aiConfigState = MutableStateFlow(AiBrainConfig())
@@ -161,12 +173,16 @@ class NexoController(private val context: Context) : CoroutineScope {
 
     /** Complete device-code login with the user code. */
     fun completeLogin(deviceCode: String) = launch {
-        val result = authManager.completeLogin(deviceCode)
-        if (result is AuthResult.Success) {
-            tokensState.value = result.tokens
-            loginInfoState.value = null
-        } else if (result is AuthResult.Failure) {
-            Log.e(TAG, "completeLogin failed", result.exception)
+        try {
+            val result = authManager.completeLogin(deviceCode)
+            if (result is AuthResult.Success) {
+                tokensState.value = result.tokens
+                loginInfoState.value = null
+            } else if (result is AuthResult.Failure) {
+                Log.e(TAG, "completeLogin failed", result.exception)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "completeLogin crashed", e)
         }
     }
 
@@ -185,26 +201,77 @@ class NexoController(private val context: Context) : CoroutineScope {
 
     /** Start scanning for LAN Bedrock servers. Emits discoveries until [stopLanScan]. */
     fun startLanScan() = launch {
-        isLanScanningState.value = true
-        lanDiscovery.startScanning().collect { info ->
-            lanServersState.value = lanServersState.value + info
+        lanScanMutex.lock()
+        try {
+            // Cancel and fully await any previous scan so its finally block cannot clobber
+            // the new job's lanScanJob reference or close the replacement scan's socket.
+            lanScanJob?.cancel()
+            lanScanJob?.join()
+            lanScanJob = null
+            lanDiscovery.stop() // ensure a clean socket/lock state before a new scan
+            lanServersState.value = emptyList()
+            isLanScanningState.value = true
+            lanScanJob = launch {
+                try {
+                    lanDiscovery.startScanning()
+                        .catch { e ->
+                            Log.e(TAG, "LAN scan failed", e)
+                            emitAll(emptyFlow())
+                        }
+                        .collect { info ->
+                            val current = lanServersState.value
+                            val exists = current.any { it.address == info.address && it.port == info.port }
+                            lanServersState.value = if (exists) {
+                                // Upsert by address + port: replace the stale entry with the latest.
+                                current.map { if (it.address == info.address && it.port == info.port) info else it }
+                            } else {
+                                current + info
+                            }
+                        }
+                } catch (e: Exception) {
+                    Log.e(TAG, "startLanScan crashed", e)
+                } finally {
+                    isLanScanningState.value = false
+                    lanScanJob = null
+                }
+            }
+        } finally {
+            lanScanMutex.unlock()
         }
-        isLanScanningState.value = false
     }
 
-    fun stopLanScan() = launch { lanDiscovery.stop(); isLanScanningState.value = false }
+    fun stopLanScan() = launch {
+        lanScanMutex.lock()
+        try {
+            lanScanJob?.cancel()
+            lanScanJob?.join()
+            lanScanJob = null
+            lanDiscovery.stop()
+            isLanScanningState.value = false
+        } finally {
+            lanScanMutex.unlock()
+        }
+    }
 
     /** Load Xbox Live friends via MPSD. */
     fun loadFriends() = launch {
-        val tokens = tokensState.value ?: return@launch
-        friendSessionsState.value = friendDiscovery.discoverFriends(tokens)
+        try {
+            val tokens = tokensState.value ?: return@launch
+            friendSessionsState.value = friendDiscovery.discoverFriends(tokens)
+        } catch (e: Exception) {
+            Log.e(TAG, "loadFriends failed", e)
+        }
     }
 
     /** Load Realms worlds. */
     fun loadRealms() = launch {
-        val result = authManager.listRealms()
-        if (result is AuthResult.RealmsList) {
-            realmsWorldsState.value = result.worlds
+        try {
+            val result = authManager.listRealms()
+            if (result is AuthResult.RealmsList) {
+                realmsWorldsState.value = result.worlds
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "loadRealms failed", e)
         }
     }
 
@@ -214,6 +281,8 @@ class NexoController(private val context: Context) : CoroutineScope {
         try {
             val tokens = tokensState.value ?: return@launch
             friendSessionsState.value = friendDiscovery.discoverJoinableSessions(tokens)
+        } catch (e: Exception) {
+            Log.e(TAG, "loadJoinableSessions failed", e)
         } finally {
             isLoadingFriendsState.value = false
         }
@@ -352,28 +421,42 @@ class NexoController(private val context: Context) : CoroutineScope {
     fun stopBot(sessionId: String) = launch {
         sessionToBotId.remove(sessionId)
         // Use startService (not startForegroundService) for stop commands — the
-        // service should already be running if there is an active session.
-        context.startService(
-            Intent(context, BotForegroundService::class.java).apply {
-                action = "com.nexo.app.action.STOP_BOT"
-                putExtra("sessionId", sessionId)
-            }
-        )
+        // service should already be running if there is an active session. Guard
+        // against IllegalStateException on backgrounded apps where the service
+        // may no longer be running.
+        try {
+            context.startService(
+                Intent(context, BotForegroundService::class.java).apply {
+                    action = "com.nexo.app.action.STOP_BOT"
+                    putExtra("sessionId", sessionId)
+                }
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "stopBot startService failed for $sessionId", e)
+        }
         selectedBotIdState.value = null
     }
 
     /** Toggle the local WebSocket bridge. */
     fun toggleWsBridge(enabled: Boolean) = launch {
-        val current = wsBridgeState.value
-        if (enabled && !current.enabled) {
-            NexoRuntime.startWsBridge(current.port)
-        } else if (!enabled && current.enabled) {
-            NexoRuntime.stopWsBridge()
+        try {
+            val current = wsBridgeState.value
+            if (enabled && !current.enabled) {
+                NexoRuntime.startWsBridge(current.port)
+            } else if (!enabled && current.enabled) {
+                NexoRuntime.stopWsBridge()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "toggleWsBridge failed", e)
         }
     }
 
     fun setWsPort(port: Int) = launch {
-        NexoRuntime.setWsPort(port)
+        try {
+            NexoRuntime.setWsPort(port)
+        } catch (e: Exception) {
+            Log.e(TAG, "setWsPort failed", e)
+        }
     }
 
     /** Save AI brain config for the selected bot. */

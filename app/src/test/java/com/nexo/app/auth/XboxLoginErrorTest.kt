@@ -78,6 +78,16 @@ class XboxLoginErrorTest {
     }
 
     @Test
+    fun `classifyLoginError does not crash when cause has a null message`() {
+        // Previously describe() used cause.message!! which threw NPE on a null
+        // message; it must degrade gracefully instead of crashing the caller.
+        val error = classifyLoginError(NullPointerException())
+        assertThat(error.kind).isEqualTo(XboxLoginErrorKind.Unknown)
+        assertThat(error.friendlyMessage).isEqualTo("Xbox sign-in failed.")
+        assertThat(error.cause).isNotNull()
+    }
+
+    @Test
     fun `preserves cause and friendly message is safe`() {
         val cause = java.io.IOException("XSTS error: 2148916233 with secret token abc123")
         val error = classifyLoginError(cause)

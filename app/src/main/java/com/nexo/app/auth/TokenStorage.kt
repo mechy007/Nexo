@@ -2,6 +2,7 @@ package com.nexo.app.auth
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
@@ -41,18 +42,29 @@ class TokenStorage(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
 
+    private companion object {
+        val TAG = "Nexo.TokenStorage"
+    }
+
     /** Lazily-created, per-Context DataStore for "nexo_auth" preferences. */
     private val dataStore: DataStore<Preferences> = context.nexoAuthDataStore
 
     private val encryptedPrefs: SharedPreferences? by lazy {
-        val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
-        EncryptedSharedPreferences.create(
-            "nexo_tokens_encrypted",
-            masterKeyAlias,
-            context,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
+        try {
+            val masterKeyAlias = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
+            EncryptedSharedPreferences.create(
+                "nexo_tokens_encrypted",
+                masterKeyAlias,
+                context,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+        } catch (e: Exception) {
+            // Keystore/encrypted prefs unavailable on this device; fall back to
+            // DataStore-only storage rather than crashing startup.
+            Log.w(TAG, "EncryptedSharedPreferences unavailable; tokens not encrypted at rest", e)
+            null
+        }
     }
 
     private val KEY_AUTH_JSON = stringPreferencesKey("auth_json")

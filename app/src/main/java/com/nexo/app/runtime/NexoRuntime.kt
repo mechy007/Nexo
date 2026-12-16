@@ -9,6 +9,8 @@ import com.nexo.app.ai.BotBrainRunner
 import com.nexo.app.ai.LocalWebSocketBridge
 import com.nexo.app.bot.BotWorldStateStore
 import com.nexo.app.network.BedrockBotClient
+import com.nexo.app.ui.NexoController
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,7 +50,10 @@ object NexoRuntime {
         private set
 
     /** Coroutine scope for launching suspending work from the WebSocket bridge callback. */
-    private val wsBridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val wsBridgeExceptionHandler = CoroutineExceptionHandler { _, exception ->
+        Log.e("Nexo", "WebSocket bridge coroutine failure", exception)
+    }
+    private val wsBridgeScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + wsBridgeExceptionHandler)
 
     /** Shared WebSocket bridge state. */
     private val _wsBridgeState = MutableStateFlow(WsBridgeState(false, 8765))
@@ -128,6 +133,11 @@ object NexoRuntime {
  * shared instances exist before the foreground service or UI needs them.
  */
 class NexoApplication : Application() {
+
+    /** Retained across configuration changes so the UI keeps one NexoController
+     *  (and its coroutines/UI state) across rotation instead of recreating it. */
+    val controller: NexoController by lazy { NexoController(applicationContext) }
+
     override fun onCreate() {
         super.onCreate()
         NexoRuntime.init(this)
